@@ -1,5 +1,7 @@
 from pathlib import Path
+from contextlib import closing
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -207,6 +209,53 @@ class Recorder:
 
 
 class FullWorkflow(unittest.TestCase):
+    def test_running_chat_and_context_are_bound_to_the_native_dispatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace, root = Path(folder) / "project", Path(folder) / "run"
+            workspace.mkdir()
+            engine.operate(root, "create", {"id": "inputs", "workspace": str(workspace),
+                "workspaceId": "workspace", "goal": "Review the baseline.",
+                "facts": "This is unconfirmed.", "runId": "r", "terminal": "t"})
+            session = "f43af156-a72b-4991-a309-2e38ae3abfaa"
+            def native(command, *args):
+                if command == "worker-start":
+                    return {"taskId": "t", "dispatchId": "d", "effects": [
+                        {"kind": "terminal", "role": "agent", "id": "structworker_unrelated",
+                         "sessionId": session}]}
+                if command == "worker-show":
+                    return {"dispatch": {"id": "d", "taskId": "t", "runId": "r",
+                        "processIncarnation": "structured:" + session}}
+                self.fail(command)
+            pilot = Pilot(root)
+            with patch.object(Pilot, "transport", return_value=NativeDriver(pilot.control, native)):
+                run = engine.operate(root, "advance", {})
+                first = run["stages"][0]
+                self.assertEqual(first["session"], "orca_session_id:" + session)
+                self.assertEqual(first["status"], "running")
+                req = {"stageId": first["id"]}
+                ctx = engine.operate(root, "context", req)
+                self.assertIn("inputs/role.md", ctx["prompt"])
+                self.assertIn("user-notes.md", ctx["materials"])
+                assignment = engine.operate(root, "context-material", {**req, "name": "assignment.json"})
+                self.assertEqual(json.loads(assignment["text"])["stage"], first["id"])
+                req["name"] = "user-notes.md"
+                self.assertEqual(engine.operate(root, "context-material", req)["text"],
+                                 "This is unconfirmed.")
+                with self.assertRaisesRegex(ValueError, "not assigned"):
+                    engine.operate(root, "context-material", {**req, "name": "../assignment.json"})
+                self.assertEqual(engine.operate(root, "status", {}), run)
+                # A pre-upgrade running row only has a dispatch. Its normal poll must find the same chat.
+                with closing(sqlite3.connect(root/"workflow.sqlite")) as db, db:
+                    state = json.loads(db.execute("select body from workflow").fetchone()[0])
+                    state["stages"][0].pop("session")
+                    db.execute("update workflow set body=?", (json.dumps(state),))
+                self.assertEqual(engine.operate(root, "collect", {})["stages"][0]["session"],
+                                 "orca_session_id:" + session)
+                path = pilot.work / "jobs" / first["id"] / "inputs/user-notes.md"
+                path.write_text("Replacement")
+                with self.assertRaisesRegex(ValueError, "changed since dispatch"):
+                    engine.operate(root, "context-material", req)
+
     def test_only_the_user_confirmed_fact_revision_reaches_research(self):
         with tempfile.TemporaryDirectory() as folder:
             workspace = Path(folder) / "project"
@@ -508,6 +557,10 @@ class FullWorkflow(unittest.TestCase):
                         self.assertEqual(author["artifacts"], [])
                         self.assertNotIn("session", author)
                         self.assertNotIn("dispatchId", author)
+                        self.assertEqual(author["chatVisibility"], "awaiting_pair")
+                        for action in ("context", "context-material", "isolated-chat"):
+                            with self.assertRaisesRegex(ValueError, "withheld|jointly released"):
+                                engine.operate(root, action, {"stageId": author["id"], "name": "role.md"})
                         with self.assertRaises(ValueError):
                             engine.operate(
                                 root,

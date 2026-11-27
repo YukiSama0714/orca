@@ -8,6 +8,9 @@ import {
   advanceWorkflow,
   decideWorkflow,
   readWorkflowArtifact,
+  readWorkflowTaskContext,
+  readWorkflowTaskMaterial,
+  readWorkflowIsolatedChat,
   stopWorkflowMonitor
 } from '../ai-infra/workflow-service'
 import { probeExperimentTarget } from '../ai-infra/workflow-ssh'
@@ -28,6 +31,23 @@ export function registerAiInfraHandlers() {
   handle('create', (input) => createWorkflow(aiInfraCreate.parse(input)))
   handle('probe', (target) => probeExperimentTarget(aiInfraSsh.parse(target)))
   handle('decide', (id, input) => decideWorkflow(z.uuid().parse(id), aiInfraDecision.parse(input)))
+  handle('context', (id, stage) =>
+    readWorkflowTaskContext(z.uuid().parse(id), z.string().min(1).max(160).parse(stage))
+  )
+  handle('contextMaterial', (id, stage, name) =>
+    readWorkflowTaskMaterial(
+      z.uuid().parse(id),
+      z.string().min(1).max(160).parse(stage),
+      z.string().min(1).max(8192).parse(name)
+    )
+  )
+  handle('isolatedChat', (id, stage, cursor) =>
+    readWorkflowIsolatedChat(
+      z.uuid().parse(id),
+      z.string().min(1).max(160).parse(stage),
+      z.string().min(1).max(8192).optional().parse(cursor)
+    )
+  )
   handle('artifact', (id, stage, name) =>
     readWorkflowArtifact(
       z.uuid().parse(id),

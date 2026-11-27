@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import {
   aiInfraRun,
+  aiInfraTaskContext,
+  aiInfraIsolatedChatPage,
   type AiInfraCreate,
   type AiInfraDecision,
   type AiInfraRun
@@ -257,4 +259,17 @@ async function applyDecision(id: string, input: AiInfraDecision) {
 export async function readWorkflowArtifact(id: string, stageId: string, name: string) {
   const result = await engine(id, 'artifact', { stageId, name })
   return z.object({ text: z.string() }).parse(result).text
+}
+
+export async function readWorkflowTaskContext(id: string, stageId: string) {
+  return aiInfraTaskContext.parse(await engine(id, 'context', { stageId }))
+}
+
+export async function readWorkflowTaskMaterial(id: string, stageId: string, name: string) {
+  const result = await engine(id, 'context-material', { stageId, name })
+  return z.object({ text: z.string() }).parse(result).text
+}
+
+export async function readWorkflowIsolatedChat(id: string, stageId: string, cursor?: string) {
+  return aiInfraIsolatedChatPage.parse(await engine(id, 'isolated-chat', { stageId, cursor }))
 }

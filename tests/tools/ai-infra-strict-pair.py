@@ -15,9 +15,53 @@ import strict_endpoint as endpoint
 import strict_pair as pair
 from materials import digest, immutable
 from native_driver import save
+from stage_context import Pilot, isolated_chat, stage_context
 
 
 class StrictBoundary(unittest.TestCase):
+    def test_transcript_requires_the_attested_dispatch_and_projects_only_public_blocks(self):
+        session = "00000000-1111-4222-aaaa-333333333333"
+        request = {"op": "transcript", "endpoint": {"runId": "run-ab"},
+                   "owner": {"runtime": "runtime-a"}, "dispatch": "dispatch-ab", "task": "task-ab",
+                   "session": "orca_session_id:" + session}
+        dispatch = {"id": "dispatch-ab", "runId": "run-ab", "taskId": "task-ab",
+                    "assigneePaneKey": "structured-agent-session-" + session + ":leaf",
+                    "processIncarnation": "structured:" + session, "completedAt": "now"}
+        page = {"dispatchId": "dispatch-ab", "source": "transcript", "warnings": ["older items omitted"],
+                "transcript": {"limited": True, "nextCursor": "owr1_next",
+                  "messages": [
+                    {"role": "reasoning", "blocks": [{"type": "text", "text": "private"}]},
+                    {"id": "user-1", "role": "user", "blocks": [{"type": "text", "text": "Can you revise?"}]},
+                    {"id": "user-2", "role": "user", "blocks": [{"type": "text", "text": "Can you revise?"}]},
+                    {"id": "answer", "role": "assistant", "blocks": [{"type": "text", "text": "Done."},
+                        {"type": "tool-call", "name": "read", "input": "private payload"}]}]}}
+        def invoke(ep, args):
+            if args == ["orchestration", "worker-show", "--dispatch", "dispatch-ab", "--full"]:
+                result = {"dispatch": dispatch}
+            elif args == ["orchestration", "worker-read", "--dispatch", "dispatch-ab",
+                          "--source", "transcript", "--limit", "20", "--full"]:
+                result = page
+            else:
+                self.fail(args)
+            return {"ok": True, "_meta": {"runtimeId": "runtime-a"}, "result": result}
+        with patch.object(endpoint, "identity", return_value={"runtime": "runtime-a"}), \
+             patch.object(endpoint, "cli", side_effect=invoke):
+            self.assertEqual(endpoint.serve(request), {"messages": [
+                {"id": "user-1", "role": "user", "text": "Can you revise?"},
+                {"id": "user-2", "role": "user", "text": "Can you revise?"},
+                {"id": "answer", "role": "assistant", "text": "Done.\n[tool: read]"}],
+                "nextCursor": "owr1_next", "clipped": True})
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                endpoint.serve({**request, "owner": {"runtime": "runtime-b"}})
+            with self.assertRaisesRegex(ValueError, "another chat"):
+                endpoint.serve({**request, "session": "orca_session_id:00000000-1111-4222-aaaa-333333333334"})
+            page["warnings"] = []
+            page.update(clipping=["message_limit"], contentComplete=False)
+            self.assertFalse(endpoint.serve(request)["clipped"])
+            page["source"] = "terminal"
+            with self.assertRaisesRegex(ValueError, "did not return"):
+                endpoint.serve(request)
+
     def test_only_permission_denials_are_evidence(self):
         for code in (errno.EACCES, errno.EPERM):
 
@@ -109,6 +153,7 @@ class StrictBoundary(unittest.TestCase):
                 },
             )
             original = "s001-opus_draft"
+            save(root / "origin/request.json", {"id": "logical-parent", "workspace": str(root)})
 
             def transport(ep, op, **args):
                 slot = ep["destination"]
@@ -122,6 +167,11 @@ class StrictBoundary(unittest.TestCase):
                         inbox="EACCES",
                         ownStorePeerRun="run_not_found",
                     )
+                if op == "transcript":
+                    self.assertEqual((slot, args["dispatch"], args["task"], args["owner"]),
+                                     ("opus", "dispatch-s002-opus_draft", "task-s002-opus_draft", owners["opus"]))
+                    self.assertEqual(args["session"], "orca_session_id:00000000-0000-0000-0000-000000000001")
+                    return {"messages": [], "nextCursor": None, "clipped": False}
                 stage = args["stage"]
                 job = Path(ep["workdir"], ".orca-strict", args["key"], stage)
                 if op != "cli":
@@ -157,14 +207,14 @@ class StrictBoundary(unittest.TestCase):
                             completedAt="T2",
                             assigneePaneKey="structured-agent-session-00000000-0000-0000-0000-000000000001",
                             followUpOf=None
-                            if stage == original
+                            if stage != "s002-opus_draft"
                             else "dispatch-" + original,
                         ),
                         worker={
                             "startOptions": {
                                 "launch": {
                                     "effective": {
-                                        "model": "claude-opus-5-5",
+                                        "model": pair.model_route({"opusProvider": "antigravity"}, slot)[1],
                                         "agent": "antigravity",
                                     }
                                 }
@@ -193,9 +243,9 @@ class StrictBoundary(unittest.TestCase):
 
             cohort = "a" * 32
 
-            def task(stage, proof, repair=None):
+            def task(stage, proof, repair=None, slot="opus"):
                 spec = dict(
-                    kind="opus_draft",
+                    kind=slot + "_draft",
                     stage=stage,
                     run="logical-parent",
                     parents={},
@@ -203,7 +253,7 @@ class StrictBoundary(unittest.TestCase):
                 )
                 if repair:
                     spec["technical_repair"] = {"stage": repair}
-                job = root / "mirror" / stage
+                job = Pilot(root).work / "jobs" / stage
                 save(job / "assignment.json", spec)
                 spec_path = job / "assignment.json"
                 inputs = {"goal.md": b"same neutral objective"}
@@ -225,8 +275,8 @@ class StrictBoundary(unittest.TestCase):
                 )
                 row = dict(
                     id=stage,
-                    role="opus_draft",
-                    model="claude-opus-5-5",
+                    role=spec["kind"],
+                    model=pair.model_route({"opusProvider": "antigravity"}, slot)[1],
                     provider="antigravity",
                     pair=cohort,
                     isolationProof=proof,
@@ -243,7 +293,7 @@ class StrictBoundary(unittest.TestCase):
                     sorted(f.name for f in (job / "out").iterdir()), sorted(required)
                 )
                 self.assertEqual(receipt["run"], "logical-parent")
-                self.assertEqual(receipt["remote_run"], "run-opus")
+                self.assertEqual(receipt["remote_run"], "run-" + slot)
                 self.assertEqual(receipt["provider"], "antigravity")
                 self.assertFalse(any((root / "opus").rglob("unexpected.txt")))
                 return receipt
@@ -261,10 +311,45 @@ class StrictBoundary(unittest.TestCase):
                 self.assertEqual(corrected["follow_up_of"], initial["dispatch"])
                 self.assertNotEqual(corrected["task"], initial["task"])
                 self.assertEqual([verb for verb, _ in calls], ["worker-start", "send"])
+                gemini = task("s003-gemini_draft", proof, slot="gemini")
+                directory = control / "strict" / cohort
+                save(directory / "config.json", config)
+                save(directory / "attestation.json", proof)
+                rows = []
+                for receipt, role in ((corrected, "opus_draft"), (gemini, "gemini_draft")):
+                    stage = receipt["stage"]
+                    mount = control / "mounts" / (stage + ".json")
+                    save(control / "preflight" / (stage + ".json"), dict(stage=stage, mounts_sha256=digest(mount.read_bytes())))
+                    seal = control / "store/stages" / stage / "receipt.json"
+                    done = {k: v for k, v in receipt.items() if k != "remote_session"}
+                    save(seal, dict(stage=stage, run=receipt["run"], kind=role, done=done))
+                    rows.append(dict(id=stage, role=role, pair=cohort, status="sealed", session=done["session"],
+                                     dispatchId=done["dispatch"], sha256=digest(seal.read_bytes()),
+                                     strict=dict(configSha=digest((directory / "config.json").read_bytes()),
+                                                 proofSha=digest((directory / "attestation.json").read_bytes()))))
+                publication = root / "pairs" / (cohort + ".json")
+                save(publication, dict(pair=cohort, authors=[{"stage": s["id"], **{k: s[k] for k in
+                         ("sha256", "dispatchId", "session")}} for s in rows]))
+                state = {"stages": rows, "publishedPairs": {cohort: digest(publication.read_bytes())}}
+                context = stage_context(root, state, rows[0], {}, material=False)
+                self.assertIn(str(root / "opus" / ".orca-strict"), context["prompt"])
+                self.assertEqual(context["materials"], ["assignment.json", "goal.md", "prior-delivery/report.md"])
+                assignment = stage_context(root, state, rows[0], {"name": "assignment.json"}, material=True)
+                self.assertEqual(json.loads(assignment["text"])["technical_repair"], {"stage": original})
+                self.assertEqual(stage_context(root, state, rows[0], {"name": "goal.md"}, material=True),
+                                 {"text": "same neutral objective"})
+                with self.assertRaisesRegex(ValueError, "not assigned"):
+                    stage_context(root, state, rows[0], {"name": "../gemini"}, material=True)
+                self.assertEqual(isolated_chat(root, state, rows[0], None)["messages"], [])
+                peer_receipt = control / "store/stages" / rows[1]["id"] / "receipt.json"
+                peer_receipt.unlink()
+                peer_receipt.write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, "Sealed author receipt changed"):
+                    isolated_chat(root, state, rows[0], None)
                 owners["opus"]["pid"] += 1
                 with self.assertRaisesRegex(ValueError, "isolation changed"):
                     task(original, proof)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 3)
 
 
 if __name__ == "__main__":

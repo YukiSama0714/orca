@@ -1,36 +1,18 @@
 import { workflowLabel } from './ai-infra-label'
 import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import { useEffect, useRef, useState } from 'react'
-import { ExternalLink, FileText } from 'lucide-react'
+import { FileText } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { openOrchestrationDispatch } from '@/lib/agent-session/open/open-agent-message-sender'
 import { useTranslate } from '@/i18n/use-translate'
-import type {
-  AiInfraDecision,
-  AiInfraRun,
-  AiInfraStage
-} from '../../../../shared/ai-infra/workflow'
-import {
-  parseOrcaSessionAddress,
-  isOrcaSessionId,
-  formatOrcaSessionAddress
-} from '../../../../shared/agent-session/identity/orca-session-address'
+import type { AiInfraDecision, AiInfraRun } from '../../../../shared/ai-infra/workflow'
+import { AiInfraStageChat } from './AiInfraStageChat'
+import { AiInfraTaskContext } from './AiInfraTaskContext'
 import { AiInfraDecisionForm } from './AiInfraDecisionForm'
 import { AiInfraFactsDiscussion } from './AiInfraFactsDiscussion'
 import { AiInfraDecisionHistory } from './AiInfraDecisionHistory'
 import { AiInfraStageWait } from './AiInfraStageWait'
-
-function sessionAddress(stage: AiInfraStage): string | undefined {
-  if (stage.dispatchId) {
-    return `dispatch:${stage.dispatchId}`
-  }
-  if (!stage.session) {
-    return undefined
-  }
-  const id = parseOrcaSessionAddress(stage.session) ?? stage.session
-  return isOrcaSessionId(id) ? formatOrcaSessionAddress(id) : undefined
-}
+import { AiInfraRunProgress, aiInfraStageAnchor } from './AiInfraRunProgress'
 
 export function AiInfraRunDetail({
   run,
@@ -84,6 +66,7 @@ export function AiInfraRunDetail({
           {run.id} · {run.location}
         </p>
       </header>
+      <AiInfraRunProgress run={run} />
       {run.error && (
         <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">
           {run.error}
@@ -115,7 +98,12 @@ export function AiInfraRunDetail({
         <h3 className="mb-2 text-sm font-semibold">{t('aiInfra.stages', 'Stages and evidence')}</h3>
         <ol className="divide-y divide-border border-y border-border">
           {run.stages.map((stage) => (
-            <li key={stage.id} className="space-y-2 py-3">
+            <li
+              key={stage.id}
+              id={aiInfraStageAnchor(stage.id)}
+              tabIndex={-1}
+              className="space-y-2 py-3"
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-xs text-muted-foreground">{stage.id}</span>
                 <span className="font-medium">{workflowLabel(t, stage.role)}</span>
@@ -128,21 +116,8 @@ export function AiInfraRunDetail({
                     ? t('aiInfra.claude', 'Claude Code · opus')
                     : [stage.provider, stage.model].filter(Boolean).join(' · ')}
                 </span>
-                {(stage.session || stage.dispatchId) && (
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      const address = sessionAddress(stage)
-                      if (address) {
-                        void openOrchestrationDispatch(address, stage.role, { kind: 'local' })
-                      }
-                    }}
-                  >
-                    <ExternalLink />
-                    {t('aiInfra.session', 'Open session')}
-                  </Button>
-                )}
+                <AiInfraStageChat runId={run.id} stage={stage} workspaceId={run.workspaceId} />
+                <AiInfraTaskContext runId={run.id} stage={stage} />
               </div>
               {stage.wait && <AiInfraStageWait wait={stage.wait} />}
               {stage.artifacts.length > 0 && (

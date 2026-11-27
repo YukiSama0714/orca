@@ -16,6 +16,20 @@ MODELS = {
     "astra": ("codex", "gpt-6.2-astra"),
 }
 
+SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def dispatch_session(dispatch):
+    pane = re.fullmatch(r"structured-agent-session-(" + SESSION_ID + r")(?::[^:]+)?",
+                        dispatch.get("assigneePaneKey") or "")
+    incarnation = dispatch.get("processIncarnation")
+    if incarnation:
+        matched = re.fullmatch(r"structured:(" + SESSION_ID + r")", incarnation)
+        if matched and (not pane or matched[1] == pane[1]):
+            return "orca_session_id:" + matched[1]
+        return None
+    return "orca_session_id:" + pane[1] if pane else None
+
 
 def model_route(meta, route):
     provider, model = MODELS[route]
@@ -157,6 +171,8 @@ class NativeDriver:
                         expected_parent,
                     ):
                         recovered = {"dispatchId": j["dispatch_id"], "taskId": j["id"]}
+                        if session := dispatch_session(exact):
+                            recovered["session"] = session
                         save(prior, recovered)
                         return recovered
             if result["state"] not in ("completed", "pending"):
@@ -193,6 +209,7 @@ class NativeDriver:
                     "AI Infra · " + stage,
                     "--body-file",
                     str(prompt),
+                    "--full",
                 )
             else:
                 args = [
@@ -215,7 +232,7 @@ class NativeDriver:
                         "--deps",
                         json.dumps([self.status(s)["task"] for s in dependencies]),
                     ]
-                receipt = self.invoke("worker-start", *common, *args)
+                receipt = self.invoke("worker-start", *common, *args, "--full")
         except NotSent:
             save(unsent, body)
             raise
@@ -224,8 +241,21 @@ class NativeDriver:
                 "Native launch has no task/dispatch. Reconcile request "
                 + body["requestId"]
             )
-        save(prior, receipt)
-        return receipt
+        # Keep the public chat identity, not the raw terminal capabilities from the full receipt.
+        start = {k: receipt[k] for k in ("taskId", "dispatchId", "runId", "state", "model",
+                                          "followUpOf", "delivery", "keptOpen") if k in receipt}
+        requested = (receipt.get("launch") or {}).get("requested") or {}
+        if requested.get("model"):
+            start["model"] = requested["model"]
+        sessions = {
+            e["sessionId"] for e in receipt.get("effects", [])
+            if (e.get("kind"), e.get("role")) == ("terminal", "agent")
+            and re.fullmatch(SESSION_ID, e.get("sessionId") or "")
+        }
+        if len(sessions) == 1:
+            start["session"] = "orca_session_id:" + sessions.pop()
+        save(prior, start)
+        return start
 
     def status(self, stage):
         completed = self.file(stage, "done")
@@ -242,16 +272,19 @@ class NativeDriver:
         ):
             raise ValueError("native dispatch identity changed")
         terminal = d.get("status")
+        session = dispatch_session(d)
         if terminal in ("failed", "abandoned", "canceled", "cancelled", "stopped"):
             raise RuntimeError(
                 "Native Dispatch " + dispatch + " ended: " + str(terminal)
             )
         if not d.get("completedAt"):
             pending = {"state": "pending", "task": task, "dispatch": dispatch}
+            if session:
+                pending["session"] = session
             turn = observed.get("turnReceipt") or {}
-            session = (d.get("processIncarnation") or "").removeprefix("structured:")
             if (
-                (turn.get("task"), turn.get("dispatch"), turn.get("session")) == (task, dispatch, session)
+                session and (turn.get("task"), turn.get("dispatch"), turn.get("session"))
+                == (task, dispatch, session.removeprefix("orca_session_id:"))
                 and turn.get("kind") in ("waiting_worker_receipt", "provider_usage_limit")
                 and type(turn.get("endedAt")) is int and turn["endedAt"] > 0
             ):
@@ -289,9 +322,7 @@ class NativeDriver:
         if len(found) != 1:
             raise ValueError("ambiguous native completion")
         m, p = found[0]
-        key = d.get("assigneePaneKey") or ""
-        sess = re.search(r"structured-agent-session-([0-9a-f-]{36})", key)
-        if not sess:
+        if not session:
             raise ValueError(
                 "A native structured chat is required to verify author identity; inspect "
                 + dispatch
@@ -305,9 +336,8 @@ class NativeDriver:
             None,
         )
         if not job or job["status"] not in ("completed", "failed"):
-            return {"state": "await_native_settlement"}
+            return {"state": "await_native_settlement", "session": session}
         original = load(self.file(stage, "intent"))
-        session = "orca_session_id:" + sess[1]
         if original["follow_up_of"]:
             old = self.status(original["follow_up_of"])
             if (

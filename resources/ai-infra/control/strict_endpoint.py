@@ -395,6 +395,70 @@ def check_mounts(job, expected):
         )
 
 
+def transcript(ep, runtime, request):
+    dispatch, task = request["dispatch"], request["task"]
+    session = request["session"]
+    require(isinstance(session, str) and session.startswith("orca_session_id:"),
+            "invalid sealed chat identity")
+    identifier = session.removeprefix("orca_session_id:")
+    require(str(uuid.UUID(identifier)) == identifier, "invalid sealed chat session")
+    require(all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", i)
+                for i in (dispatch, task)), "invalid sealed dispatch identity")
+    cursor = request.get("cursor")
+    if cursor is not None:
+        require(isinstance(cursor, str) and len(cursor) <= 2048
+                and re.fullmatch(r"owr1_[A-Za-z0-9_-]+", cursor), "invalid transcript cursor")
+    worker = success(cli(ep, ["orchestration", "worker-show", "--dispatch", dispatch, "--full"]),
+                     runtime)["dispatch"]
+    require((worker["id"], worker["runId"], worker["taskId"]) == (dispatch, ep["runId"], task)
+            and worker.get("completedAt"), "strict dispatch no longer matches the sealed receipt")
+    pane = (worker.get("assigneePaneKey") or "").split(":")[0]
+    incarnation = worker.get("processIncarnation")
+    require(pane == "structured-agent-session-" + identifier
+            and (not incarnation or incarnation == "structured:" + identifier),
+            "strict dispatch belongs to another chat")
+    args = ["orchestration", "worker-read", "--dispatch", dispatch, "--source", "transcript",
+            "--limit", "20", "--full"]
+    if cursor is not None:
+        args.extend(["--cursor", cursor])
+    result = success(cli(ep, args), runtime)
+    require(result.get("dispatchId") == dispatch and result.get("source") == "transcript"
+            and result.get("sourceExact") is not False and result.get("fallbackReason") is None,
+            "the attested host did not return this dispatch's transcript")
+    page = result["transcript"]
+    rows = page["messages"]
+    require(isinstance(rows, list) and len(rows) <= 20, "invalid transcript page")
+    clipped = bool(set(result.get("clipping") or []) - {"message_limit"} or result.get("warnings")
+                   or (result.get("contentComplete") is False and not page.get("limited")))
+    messages = []
+    message_ids = set()
+    for item in rows:
+        role = item.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        parts = []
+        for block in item["blocks"]:
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif block.get("type") == "tool-call":
+                parts.append("[tool: " + str(block.get("name", "tool"))[:128] + "]")
+            elif block.get("type") == "tool-result":
+                parts.append("[tool result]")
+        if parts:
+            message_id = item.get("id")
+            require(isinstance(message_id, str) and 0 < len(message_id) <= 2048 and message_id not in message_ids,
+                    "invalid or duplicate native transcript message ID")
+            message_ids.add(message_id)
+            body = "\n".join(parts)
+            clipped |= len(body) > 16384
+            messages.append({"id": message_id, "role": role, "text": body[:16384]})
+    next_cursor = page.get("nextCursor") if rows and page.get("limited") else None
+    require(next_cursor is None or (isinstance(next_cursor, str) and len(next_cursor) <= 2048
+            and next_cursor != cursor and re.fullmatch(r"owr1_[A-Za-z0-9_-]+", next_cursor)),
+            "remote transcript cursor did not advance")
+    return {"messages": messages, "nextCursor": next_cursor, "clipped": clipped}
+
+
 def serve(request):
     ep, op = request["endpoint"], request["op"]
     if op == "owner":
@@ -406,6 +470,8 @@ def serve(request):
     )
     if op == "deny":
         return denial(ep, request["peer"])
+    if op == "transcript":
+        return transcript(ep, current["runtime"], request)
     job = remote_job(ep, request["key"], request["stage"])
     if op == "stage":
         for name, record in request["files"].items():

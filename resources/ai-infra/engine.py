@@ -18,6 +18,7 @@ from native_driver import model_route
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import safe_file
 from development import git, commit, checkout
+from stage_context import chat_visibility, isolated_chat, stage_context
 
 
 def now():
@@ -786,6 +787,8 @@ def advance(root, state, recover):
                 supplied=data,
             )
             row.update(status="running", dispatchId=launch["dispatchId"])
+            if launch.get("session"):
+                row["session"] = launch["session"]
             return
         try:
             receipt = p.settle(row["id"])
@@ -815,6 +818,8 @@ def advance(root, state, recover):
             repair_delivery(state, row)
             continue
         if receipt.get("state") in ("pending", "await_native_settlement"):
+            if receipt.get("session"):
+                row["session"] = receipt["session"]
             if receipt.get("wait"):
                 row["wait"] = receipt["wait"]
             else:
@@ -868,11 +873,11 @@ def shown(state):
             )
             if k in row
         }
-        if row.get("pair") and row["pair"] not in state.get("publishedPairs", {}):
-            public["artifacts"] = []
-            public.pop("session", None)
-            public.pop("dispatchId", None)
-        if row.get("strict"):
+        visibility = chat_visibility(state, row)
+        if visibility:
+            public["chatVisibility"] = visibility
+            if visibility == "awaiting_pair":
+                public["artifacts"] = []
             public.pop("dispatchId", None)
             public.pop("session", None)
         rows.append(public)
@@ -923,11 +928,14 @@ def operate(root, action, req):
     dbpath = root / "workflow.sqlite"
     if action != "create":
         require(dbpath.is_file(), "no AI Infra run at selected location")
-    with closing(sqlite3.connect(str(dbpath), timeout=15)) as db, db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
-        )
-        if action not in ("status", "artifact"):
+    readonly = action in ("status", "artifact", "context", "context-material", "isolated-chat")
+    uri = dbpath.resolve().as_uri() + "?mode=ro" if readonly else str(dbpath)
+    with closing(sqlite3.connect(uri, timeout=15, uri=readonly)) as db, db:
+        if action == "create":
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
+            )
+        if not readonly:
             db.execute("BEGIN IMMEDIATE")
         record = db.execute("SELECT body FROM workflow WHERE id=1").fetchone()
         state = json.loads(record[0]) if record else None
@@ -951,6 +959,11 @@ def operate(root, action, req):
                 return shown(state)
             if action == "artifact":
                 return artifact(root, state, req)
+            if action == "isolated-chat":
+                return isolated_chat(root, state, stage_by_id(state, req["stageId"]), req.get("cursor"))
+            if action in ("context", "context-material"):
+                return stage_context(root, state, stage_by_id(state, req["stageId"]), req,
+                                     material=action == "context-material")
             before = encoded(state)
             if action == "decide":
                 decide(root, state, req)
@@ -986,7 +999,7 @@ if __name__ == "__main__":
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument(
         "action",
-        choices=("create", "status", "advance", "collect", "decide", "artifact"),
+        choices=("create", "status", "advance", "collect", "decide", "artifact", "context", "context-material", "isolated-chat"),
     )
     args = parser.parse_args()
     try:

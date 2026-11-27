@@ -61,6 +61,50 @@ export const developmentDecision = defineFixture({
   )
 })
 
+export const parallelCandidateChecks = defineFixture({
+  width: 720,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          ...baseline,
+          phase: 'candidate_checks',
+          status: 'running',
+          gate: undefined,
+          stages: [
+            {
+              id: 's001-facts',
+              role: 'facts',
+              model: 'gemini-4-neon',
+              status: 'sealed',
+              artifacts: []
+            },
+            ...baseline.stages,
+            {
+              id: 's014-code_review',
+              role: 'code_review',
+              model: 'gpt-6.2-sol',
+              status: 'running',
+              artifacts: []
+            },
+            {
+              id: 's015-candidate_verification',
+              role: 'candidate_verification',
+              model: 'gpt-6.2-sol',
+              status: 'running',
+              artifacts: [],
+              wait: { kind: 'waiting_worker_receipt', endedAt: Date.UTC(2026, 10, 27) }
+            }
+          ]
+        }}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+      />
+    </div>
+  )
+})
+
 export const factsDiscussion = defineFixture({
   width: 720,
   render: () => (

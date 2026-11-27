@@ -85,6 +85,7 @@ export const aiInfraRun = lazyZodSchema(() =>
         status: z.string(),
         session: z.string().optional(),
         dispatchId: z.string().optional(),
+        chatVisibility: z.enum(['awaiting_pair', 'isolated']).optional(),
         wait: z
           .object({
             kind: z.enum(['waiting_worker_receipt', 'provider_usage_limit']),
@@ -104,6 +105,20 @@ export type AiInfraCreate = z.infer<typeof aiInfraCreate>
 export type AiInfraSsh = z.infer<typeof aiInfraSsh>
 export type AiInfraDecision = z.infer<typeof aiInfraDecision>
 
+export const aiInfraTaskContext = lazyZodSchema(() =>
+  z.object({ prompt: z.string(), materials: z.array(z.string()) })
+)
+export type AiInfraTaskContext = z.infer<typeof aiInfraTaskContext>
+
+export const aiInfraIsolatedChatPage = lazyZodSchema(() =>
+  z.object({
+    messages: z.array(z.object({ id: z.string().min(1), role: z.string(), text: z.string() })),
+    nextCursor: z.string().nullable(),
+    clipped: z.boolean().optional()
+  })
+)
+export type AiInfraIsolatedChatPage = z.infer<typeof aiInfraIsolatedChatPage>
+
 export type AiInfraApi = {
   list(workspaceId: string): Promise<AiInfraRun[]>
   get(id: string): Promise<AiInfraRun>
@@ -111,5 +126,8 @@ export type AiInfraApi = {
   advance(id: string): Promise<AiInfraRun>
   decide(id: string, input: AiInfraDecision): Promise<AiInfraRun>
   readArtifact(id: string, stageId: string, name: string): Promise<string>
+  readTaskContext(id: string, stageId: string): Promise<AiInfraTaskContext>
+  readTaskMaterial(id: string, stageId: string, name: string): Promise<string>
+  readIsolatedChat(id: string, stageId: string, cursor?: string): Promise<AiInfraIsolatedChatPage>
   probe(target: AiInfraSsh): Promise<{ hostname: string; python: string }>
 }
