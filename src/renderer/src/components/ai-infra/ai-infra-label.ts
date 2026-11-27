@@ -6,6 +6,7 @@ const workflowLabels: Record<string, string> = {
   G3: 'G3 · Delivery decision',
   isolation: 'Draft isolation',
   review_budget: 'Another review round',
+  facts: 'Discuss shared facts',
   research: 'Topic research',
   metrics: 'Metrics and trade-offs',
   plan: 'Baseline experiment design',

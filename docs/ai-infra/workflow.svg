@@ -1,9 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="1690" viewBox="0 0 1060 1690" role="img" aria-labelledby="tit desc">
-<title id="tit">Orca_plus 的 AI Infra 工作流</title><desc id="desc">三个用户决策、两次独立审案、基线复验和候选并行验收。箭头标出实际返工方向。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="1954" viewBox="0 0 1060 1954" role="img" aria-labelledby="tit desc">
+<title id="tit">Orca_plus 的 AI Infra 工作流</title><desc id="desc">Gemini 与用户核实事实，再启动选题、基线与开发。G1 选题、G2 立项、G3 验收。</desc>
 <defs><marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4a4554"/></marker></defs>
 <style>text{font-family:"PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;fill:#24232d}.title{font-weight:650;font-size:37px}.node{font-size:23px;font-weight:610}.model{font-size:16px;fill:#544d64}.detail{font-size:16px}.cap{font-size:15px;fill:#625e6b}.edge{fill:none;stroke:#4a4554;stroke-width:1.8;marker-end:url(#end)}</style><rect width="100%" height="100%" fill="white"/>
 <text x="70" y="60" class="title">Orca_plus  /  AI Infra 工作流</text>
-<text x="72" y="95" class="model">vLLM 研究项目 · 从可测量的假设，到可复查的候选提交</text>
+<text x="72" y="95" class="model">vLLM 研究项目 · 从开放调研到候选提交</text>
+<rect x="190" y="130" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="164" class="node">Gemini 整理共享事实草稿</text>
+<text x="214" y="192" class="model">Gemini 4-Neon</text>
+<text x="214" y="215" class="detail">从你的研究目标和可选线索出发，区分已知事实与待确认问题</text>
+<path class="edge" d="M546 229 V259"/>
+<rect x="190" y="262" width="712" height="98" fill="#fff4d6" stroke="#ab812d" stroke-width="1.6"/>
+<text x="214" y="296" class="node">你核对共享事实</text>
+<text x="214" y="324" class="model">直接回复更正或补充，由原 Gemini 会话修订</text>
+<text x="214" y="347" class="detail">确认当前草稿后开始调研，也可以确认暂时没有额外事实</text>
+<path class="edge" d="M190 315 H83 V178 H188"/>
+<rect x="68" y="232" width="110" height="25" fill="#f1f1f3"/>
+<text x="76" y="251" class="cap">回复 Gemini</text>
+<path class="edge" d="M546 361 V391"/>
+<g transform="translate(0,264)">
 <rect x="190" y="130" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
 <text x="214" y="164" class="node">调研方向与指标</text>
 <text x="214" y="192" class="model">Gemini 4-Neon · GPT-6.2-Sol</text>
@@ -70,4 +84,4 @@
 <line x1="72" y1="1575" x2="988" y2="1575" stroke="#d9d5e0"/>
 <text x="72" y="1607" class="detail">双方案　Gemini 与 Opus 分开起草，两份回执齐全后交给 Opus 综合。</text>
 <text x="72" y="1637" class="detail">严格模式须通过双向文件和消息隔离实测。SSH 实验在本轮冻结的节点执行。</text>
-</svg>
+</g></svg>

@@ -60,3 +60,42 @@ export const developmentDecision = defineFixture({
     </div>
   )
 })
+
+export const factsDiscussion = defineFixture({
+  width: 720,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          id: 'vllm-facts',
+          workspaceId: 'fixture-workspace',
+          location: 'local',
+          goal: 'Find a vLLM experiment using scheduler PRs and OS scheduling mechanisms.',
+          phase: 'facts',
+          status: 'awaiting_decision',
+          updatedAt: '2026-11-27T10:00:00Z',
+          gate: {
+            id: 'facts',
+            token: 'fixture-facts',
+            choices: ['confirm', 'clarify', 'stop'],
+            draft:
+              'The target is the vLLM checkout in this workspace.\nCPU experiments can run locally. The GPU budget is unknown.',
+            questions: 'Should the first round prioritize topics that can be tested on a CPU?'
+          },
+          stages: [
+            {
+              id: 's001-facts',
+              role: 'facts',
+              model: 'Gemini 4-Neon',
+              status: 'sealed',
+              artifacts: ['report.md']
+            }
+          ]
+        }}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+      />
+    </div>
+  )
+})

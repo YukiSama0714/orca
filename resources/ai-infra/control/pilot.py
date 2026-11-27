@@ -107,8 +107,9 @@ class Pilot:
         workflow=admission.safe_file(self.bundle,'AGENTS.md').read_bytes()
         require(bool(workflow.strip()), 'AGENTS.md is empty')
         fact_files = tree_files(facts)
-        require(bool(fact_files), 'facts directory is empty')
-        role_files = {role: admission.safe_file(roles, role+'.md').read_bytes() for _,role,_,_ in ROLES.values()}
+        require(fact_files or meta.get('factsConversation'), 'facts directory is empty')
+        role_files = {role: admission.safe_file(roles, role+'.md').read_bytes() for _,role,_,_ in ROLES.values()
+                      if role != 'facts' or meta.get('factsConversation')}
         self.control.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
         # A partially initialized run can only be resumed with the same selection.
@@ -142,6 +143,15 @@ class Pilot:
         require(data.get('workflow_version')=='1.9','use the original pilot for this older Run or initialize a new Run')
         require(load(self.control/'initialized.json')['input_lock_sha256']==digest(path.read_bytes()),'run input lock changed')
         require(data['meta']==load(self.control/'run-meta.json'),'run metadata changed')
+        confirmation = self.control/'fact-confirmation.json'
+        if data['meta'].get('factsConversation') and confirmation.exists():
+            ref = load(confirmation)
+            decision = admission.safe_file(self.root/'decisions', stage_id(ref['token'])+'.json').read_bytes()
+            require(digest(decision)==ref['decisionSha256'], 'shared facts decision changed')
+            record = json.loads(decision)
+            require((record['gate'], record['decision'], record['token'])==('facts', 'confirm', ref['token']),
+                    'shared facts require user confirmation')
+            data['facts']['BRIEF.md'] = record['briefSha256']
         return data
 
     def transport(self):
@@ -155,6 +165,8 @@ class Pilot:
 
     def initial_inputs(self, data, kind):
         role=ROLES[kind][1]
+        if data['meta'].get('factsConversation') and kind!='facts':
+            require('BRIEF.md' in data['facts'], 'confirm the shared facts before dispatching research')
         facts=tree_files(self.work/'facts')
         require({k:digest(v) for k,v in facts.items()}==data['facts'], 'frozen facts changed')
         role_bytes=admission.safe_file(self.control/'roles',role+'.md').read_bytes()
@@ -188,6 +200,7 @@ class Pilot:
         data=self.lock()
         profile,role,requires,extra_files=ROLES[kind]
         allowed=set(requires) | {'gemini_draft','opus_draft','previous_design','previous_design_review','previous_candidate','previous_code_review','previous_verification','assessment','supplement'}
+        if kind=='facts':allowed.add('previous_facts')
         if kind=='plan':allowed.update(('previous_plan','previous_review'))
         if kind=='review':allowed.add('previous_review')
         require(set(requires)<=set(parents)<=allowed,'missing or unapproved upstream input')
@@ -239,7 +252,7 @@ class Pilot:
                     correction['prior-delivery/remote-execution.json'] = receipt_bytes(verified)
             follow=repair
         elif follow:
-            expected={'plan':'previous_plan','review':'previous_review','design':'previous_design','design_review':'previous_design_review','implementation':'previous_candidate','code_review':'previous_code_review','candidate_verification':'previous_verification'}.get(kind)
+            expected={'facts':'previous_facts','plan':'previous_plan','review':'previous_review','design':'previous_design','design_review':'previous_design_review','implementation':'previous_candidate','code_review':'previous_code_review','candidate_verification':'previous_verification'}.get(kind)
             require(expected and parents.get(expected)==follow,'follow must address the author of the previous version')
             spec['continue_from']=expected
         if kind=='plan' and 'previous_plan' in parents:

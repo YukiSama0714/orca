@@ -17,6 +17,7 @@ import {
   formatOrcaSessionAddress
 } from '../../../../shared/agent-session/identity/orca-session-address'
 import { AiInfraDecisionForm } from './AiInfraDecisionForm'
+import { AiInfraFactsDiscussion } from './AiInfraFactsDiscussion'
 import { AiInfraDecisionHistory } from './AiInfraDecisionHistory'
 import { AiInfraStageWait } from './AiInfraStageWait'
 
@@ -88,9 +89,22 @@ export function AiInfraRunDetail({
           {run.error}
         </p>
       )}
-      {run.gate && (
-        <AiInfraDecisionForm key={run.gate.token} gate={run.gate} busy={busy} onDecide={onDecide} />
-      )}
+      {run.gate &&
+        (run.gate.id === 'facts' ? (
+          <AiInfraFactsDiscussion
+            key={run.gate.token}
+            gate={run.gate}
+            busy={busy}
+            onDecide={onDecide}
+          />
+        ) : (
+          <AiInfraDecisionForm
+            key={run.gate.token}
+            gate={run.gate}
+            busy={busy}
+            onDecide={onDecide}
+          />
+        ))}
       <AiInfraDecisionHistory decisions={run.decisions} />
       {run.status === 'blocked' && !run.gate && (
         <Button variant="outline" size="sm" disabled={busy} onClick={onAdvance}>

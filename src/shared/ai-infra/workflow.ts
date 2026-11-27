@@ -52,7 +52,15 @@ export const aiInfraRun = lazyZodSchema(() =>
     updatedAt: z.string(),
     location: z.string(),
     error: z.string().optional(),
-    gate: z.object({ id: z.string(), token: z.string(), choices: z.array(z.string()) }).optional(),
+    gate: z
+      .object({
+        id: z.string(),
+        token: z.string(),
+        choices: z.array(z.string()),
+        draft: z.string().optional(),
+        questions: z.string().optional()
+      })
+      .optional(),
     decisions: z
       .array(
         z.object({

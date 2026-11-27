@@ -58,7 +58,7 @@ def enqueue(state, role, parents=None, *, follow=None, repair=None):
 
 def repair_delivery(state, row):
     revision = enqueue(state, row["role"], row["parents"], repair=row["id"])
-    for field in ("pair", "strict"):
+    for field in ("pair", "strict", "replyToken"):
         if field in row:
             revision[field] = row[field]
 
@@ -86,9 +86,11 @@ def package(root, row):
     return root / "control/store/stages" / row["id"]
 
 
-def facts_for(request):
-    text = request.get("facts") or "No additional user-supplied facts."
-    facts = {"BRIEF.md": text.encode()}
+def facts_for(request, *, confirmed_at_creation=False):
+    facts = {}
+    if confirmed_at_creation:
+        text = request.get("facts") or "No additional user-supplied facts."
+        facts["BRIEF.md"] = text.encode()
     if request["template"] == "fcfs":
         profile = BUNDLE / "experiments/fcfs"
         manifest = load(profile / "provenance.json")
@@ -105,11 +107,12 @@ def facts_for(request):
             raw = (profile / "source" / name).read_bytes()
             require(digest(raw) == file["sha256"], "bundled source fixture changed")
             facts["source/" + name] = raw
-        facts["BRIEF.md"] += (
-            "\nFCFS benchmark source commit "
-            + manifest["commit"]
-            + "; GPU budget is zero."
-        ).encode()
+        if confirmed_at_creation:
+            facts["BRIEF.md"] += (
+                "\nFCFS benchmark source commit "
+                + manifest["commit"]
+                + "; GPU budget is zero."
+            ).encode()
     return facts
 
 
@@ -135,10 +138,15 @@ def create(root, req):
     origin = root / "origin"
     immutable(origin / "request.json", encoded(req))
     immutable(origin / "goal.md", req["goal"].encode())
-    install_inputs(origin / "facts", facts_for(req))
     p = Pilot(root)
     prior_lock = p.control / "input-lock.json"
-    freeze_template = not prior_lock.exists() or "template" in load(prior_lock)["meta"]
+    previous = load(prior_lock)["meta"] if prior_lock.is_file() else None
+    converse = (
+        previous.get("factsConversation", False) if previous is not None
+        else not (origin / "facts/BRIEF.md").is_file()
+    )
+    freeze_template = previous is None or "template" in previous
+    install_inputs(origin / "facts", facts_for(req, confirmed_at_creation=not converse))
     p.initialize(
         {
             "workspace": req["workspace"],
@@ -146,6 +154,7 @@ def create(root, req):
             "run": req["runId"],
             "terminal": req["terminal"],
             "opusProvider": req["opusProvider"],
+            **({"factsConversation": True} if converse else {}),
             **({"template":req["template"]} if freeze_template else {}),
             **({"opusModel": req["opusModel"]} if "opusModel" in req else {}),
         },
@@ -170,13 +179,13 @@ def create(root, req):
         state["opusModel"] = req["opusModel"]
     state.update(
         status="running",
-        phase="research",
+        phase="facts" if converse else "research",
         location=(req.get("executionTarget") or {}).get("destination", "local"),
         stages=[],
         decisions=[],
         updatedAt=now(),
     )
-    enqueue(state, "research")
+    enqueue(state, state["phase"])
     return state
 
 
@@ -337,6 +346,14 @@ def finish_phase(root, state, rows):
                 **{s["role"]: s["id"] for s in drafts},
             },
         )
+    elif kind == "facts":
+        gate(state, "facts", ["confirm", "clarify", "stop"])
+        proposed = artifact(root, state, {"stageId": row["id"], "name": "report.md"})
+        evidence = artifact(root, state, {"stageId": row["id"], "name": "handoff.json"})
+        state["gate"]["draft"] = proposed["text"]
+        questions = json.loads(evidence["text"]).get("questions")
+        if questions:
+            state["gate"]["questions"] = questions
     elif kind == "research":
         moving(state, "metrics")
         enqueue(state, "metrics", parents(state, research="research"))
@@ -493,7 +510,7 @@ def decide(root, state, req):
     choice = req.get("decision")
     require(choice in g["choices"], "decision is unavailable")
     note = req.get("note", "")
-    if choice in ("supplement", "revise") and g["id"] != "review_budget":
+    if choice in ("supplement", "revise", "clarify") and g["id"] != "review_budget":
         require(isinstance(note, str) and note.strip(), "specify the requested changes")
     receipt_path = root / "decisions" / (g["token"] + ".json")
     d = {"gate": g["id"], "token": g["token"], "decision": choice, "note": note}
@@ -508,6 +525,20 @@ def decide(root, state, req):
     d["subjects"] = {
         s["id"]: s["sha256"] for s in state["stages"] if s["status"] == "sealed"
     }
+    if g["id"] == "facts" and choice == "confirm":
+        stage = latest(state, "facts")
+        brief = artifact(root, state, {"stageId": stage["id"], "name": "report.md"})["text"]
+        require(brief == g["draft"], "the shared facts draft differs from the user preview")
+        raw = brief.encode()
+        d.update(briefSha256=digest(raw), stage=stage["id"])
+        # Persist the user's exact choice before publishing files so a retry cannot choose another draft.
+        immutable(receipt_path, encoded(d))
+        pilot = Pilot(root)
+        for parent in (root / "origin", pilot.work):
+            immutable(physical_subdir(parent, "facts") / "BRIEF.md", raw)
+        immutable(pilot.control / "fact-confirmation.json", encoded({
+            "token": g["token"], "decisionSha256": digest(encoded(d)),
+        }))
     if g["id"] == "G1" and choice == "approve":
         require(
             isinstance(req.get("criteria"), str) and req["criteria"].strip(),
@@ -567,6 +598,15 @@ def decide(root, state, req):
             ],
             phase=choice,
         )
+    elif g["id"] == "facts":
+        if choice == "confirm":
+            moving(state, "research")
+            enqueue(state, "research")
+        else:
+            author = latest(state, "facts")
+            moving(state, "facts")
+            revision = enqueue(state, "facts", {"previous_facts": author["id"]}, follow=author["id"])
+            revision["replyToken"] = g["token"]
     elif g["id"] == "isolation":
         state["designRoute"] = "strict" if choice == "retry" else choice
         begin_design(root, state, state.pop("pendingDesign"))
@@ -610,7 +650,8 @@ def prepare_task(root, p, state, row):
     # Only signed user decisions reach both independent authors, without prior authors' recommendations.
     if state.get("criteria"):
         inputs["criteria.json"] = encoded(state["criteria"])
-    if state["decisions"]:
+    decisions = [record for record in state["decisions"] if record["gate"] != "facts"]
+    if decisions:
         inputs["decisions.json"] = encoded(
             [
                 {
@@ -618,9 +659,19 @@ def prepare_task(root, p, state, row):
                     for k, v in record.items()
                     if k not in ("subjects", "token", "requestSha")
                 }
-                for record in state["decisions"]
+                for record in decisions
             ]
         )
+    if role == "facts":
+        initial = load(root / "origin/request.json").get("facts")
+        if initial:
+            inputs["user-notes.md"] = initial.encode()
+        if row.get("replyToken"):
+            token = row["replyToken"]
+            decision = next(r for r in state["decisions"] if r["token"] == token)
+            require(load(root / "decisions" / (token + ".json")) == decision,
+                    "the user's clarification differs from its decision record")
+            inputs["user-reply.md"] = decision["note"].encode()
     if row.get("pair"):
         if state["phase"] == "design":
             for source in ("baseline", "replication"):

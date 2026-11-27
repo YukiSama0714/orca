@@ -34,7 +34,7 @@ class Recorder:
     def status(self, stage):
         return self.completed.get(stage, {"state": "pending"})
 
-    def finish(self, p, row, decline=()):
+    def finish(self, p, row, decline=(), *, draft=None, questions=None):
         stage = row["id"]
         event = self.dispatched[stage]
         task = event["taskId"]
@@ -53,6 +53,8 @@ class Recorder:
             )
 
         files = {}
+        if kind == "facts" and questions is not None:
+            hand["questions"] = questions
         if kind in ("design", "plan"):
             script = "import sys\n"
             write("bench.py" if kind == "plan" else "verify.py", script.encode())
@@ -185,12 +187,10 @@ class Recorder:
                 ],
             },
         )
-        (out / "report.md").write_text(
-            "Stage "
-            + kind
-            + "\n"
-            + "\n".join(f'[{k}]({v} "evidence:{k}")' for k, v in files.items())
+        report = "Stage " + kind + "\n" + "\n".join(
+            f'[{k}]({v} "evidence:{k}")' for k, v in files.items()
         )
+        (out / "report.md").write_text(report if draft is None else draft)
         self.completed[stage] = {
             "run": assignment["run"],
             "stage": stage,
@@ -207,6 +207,79 @@ class Recorder:
 
 
 class FullWorkflow(unittest.TestCase):
+    def test_only_the_user_confirmed_fact_revision_reaches_research(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / "project"
+            workspace.mkdir()
+            root = Path(folder) / "run"
+            seed = "Unconfirmed: reserve the eight cards in rack Z."
+            question = "Is rack Z available to this run?"
+            reply = "Remove rack Z. We have CPU access; GPU availability is unknown."
+            draft = "GPU availability is unknown.\nCPU access is confirmed.\n"
+            engine.operate(root, "create", {
+                "id": "facts-fixture",
+                "workspaceId": "workspace",
+                "workspace": str(workspace),
+                "goal": "Find a vLLM research direction",
+                "facts": seed,
+                "runId": "run_facts",
+                "terminal": "terminal_fixture",
+            })
+            pilot = Pilot(root)
+            native = Recorder()
+            with patch.object(Pilot, "transport", return_value=native):
+                first = engine.operate(root, "advance", {})["stages"][-1]
+                self.assertEqual(first["role"], "facts")
+                native.finish(pilot, first, draft=seed, questions=question)
+                gate = engine.operate(root, "advance", {})["gate"]
+                self.assertEqual(
+                    (gate["id"], gate["draft"], gate["questions"]),
+                    ("facts", seed, question),
+                )
+                self.assertEqual(engine.operate(root, "collect", {})["gate"], gate)
+                clarify = {
+                    "gate": "facts",
+                    "token": gate["token"],
+                    "decision": "clarify",
+                    "note": reply,
+                }
+                with self.assertRaises(ValueError):
+                    engine.operate(root, "decide", {**clarify, "note": " "})
+                engine.operate(root, "decide", clarify)
+                engine.operate(root, "decide", clarify)
+                second = engine.operate(root, "advance", {})["stages"][-1]
+                self.assertEqual(second["role"], "facts")
+                original, revision = native.dispatched.values()
+                self.assertEqual(revision["session"], original["session"])
+                self.assertNotEqual(revision["taskId"], original["taskId"])
+                self.assertNotEqual(revision["dispatchId"], original["dispatchId"])
+                self.assertEqual(revision["follow"], first["id"])
+                inputs = pilot.work / "jobs" / second["id"] / "inputs"
+                material = b"\n".join(
+                    f.read_bytes() for f in inputs.rglob("*") if f.is_file()
+                )
+                self.assertIn(reply.encode(), material)
+                native.finish(pilot, second, draft=draft)
+                gate = engine.operate(root, "advance", {})["gate"]
+                self.assertEqual(gate["draft"], draft)
+                with self.assertRaises(ValueError):
+                    engine.operate(root, "decide", {**clarify, "decision": "confirm"})
+                self.assertEqual(engine.operate(root, "status", {})["gate"], gate)
+                confirm = {"gate": "facts", "token": gate["token"], "decision": "confirm"}
+                engine.operate(root, "decide", confirm)
+                engine.operate(root, "decide", confirm)
+                run = engine.operate(root, "advance", {})
+            self.assertEqual(
+                [row["role"] for row in run["stages"]], ["facts", "facts", "research"]
+            )
+            recipient = pilot.work / "jobs" / run["stages"][-1]["id"] / "inputs"
+            self.assertEqual((recipient / "facts/BRIEF.md").read_bytes(), draft.encode())
+            shared = b"\n".join(
+                path.read_bytes() for path in recipient.rglob("*") if path.is_file()
+            )
+            for private_text in (seed, question, reply):
+                self.assertNotIn(private_text.encode(), shared)
+
     def test_fcfs_plan_binds_its_physical_protocol(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "run"
@@ -228,6 +301,13 @@ class FullWorkflow(unittest.TestCase):
             pilot = Pilot(root)
             native = Recorder()
             with patch.object(Pilot, "transport", return_value=native):
+                stage = engine.operate(root, "advance", {})["stages"][-1]
+                native.finish(pilot, stage, draft="CPU only.\n")
+                gate = engine.operate(root, "advance", {})["gate"]
+                engine.operate(
+                    root, "decide",
+                    {"gate": "facts", "token": gate["token"], "decision": "confirm"},
+                )
                 for _ in ("research", "metrics"):
                     state = engine.operate(root, "advance", {})
                     native.finish(pilot, state["stages"][-1])
@@ -254,6 +334,7 @@ class FullWorkflow(unittest.TestCase):
                 (job / assignment["result_contract"]["protocol"]).read_bytes(),
                 (BUNDLE / "experiments/fcfs/contract.md").read_bytes(),
             )
+            self.assertEqual((job / "inputs/facts/BRIEF.md").read_bytes(), b"CPU only.\n")
 
     def test_invalid_submissions_return_to_original_session_after_human_decision(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -314,7 +395,13 @@ class FullWorkflow(unittest.TestCase):
                 )
                 native.finish(pilot, stage)
                 run = engine.operate(root, "advance", {})
-                self.assertEqual(run["phase"], "metrics")
+                self.assertEqual(run["gate"]["id"], "facts")
+                run = engine.operate(
+                    root, "decide",
+                    {"gate": "facts", "token": run["gate"]["token"], "decision": "stop"},
+                )
+                self.assertEqual(run["status"], "stopped")
+                self.assertFalse(any(stage["role"] == "research" for stage in run["stages"]))
 
     def test_independent_revisions_and_candidate(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -356,6 +443,7 @@ class FullWorkflow(unittest.TestCase):
                         g = s["gate"]
                         saw.add(g["id"])
                         decision = {
+                            "facts": "confirm",
                             "isolation": "dual",
                             "G1": "approve",
                             "G2": "develop",
@@ -427,7 +515,7 @@ class FullWorkflow(unittest.TestCase):
                                 {"stageId": author["id"], "name": "report.md"},
                             )
                 self.assertEqual(s["status"], "completed", s.get("error"))
-                self.assertEqual(saw, {"G1", "G2", "G3", "isolation"})
+                self.assertEqual(saw, {"facts", "G1", "G2", "G3", "isolation"})
                 self.assertEqual(declines, [])
                 self.assertEqual(len(hidden), 2)
                 self.assertEqual((workspace / "item.py").read_text(), "base")
@@ -441,7 +529,7 @@ class FullWorkflow(unittest.TestCase):
                         root, "artifact", {"stageId": r["id"], "name": "report.md"}
                     )["text"],
                 )
-                self.assertEqual(len(s["stages"]), 23)
+                self.assertEqual(len(s["stages"]), 24)
 
 
 class ProposalRoute(unittest.TestCase):

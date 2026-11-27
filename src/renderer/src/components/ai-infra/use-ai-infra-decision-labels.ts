@@ -3,6 +3,8 @@ import { useTranslate } from '@/i18n/use-translate'
 export function useAiInfraDecisionLabels(): Record<string, string> {
   const t = useTranslate()
   return {
+    confirm: t('aiInfra.confirmFacts', 'Confirm and start research'),
+    clarify: t('aiInfra.clarifyFacts', 'Send reply to Gemini'),
     approve: t('aiInfra.approve', 'Approve the topic and budget'),
     develop: t('aiInfra.develop', 'Invest in development'),
     supplement: t('aiInfra.supplement', 'Request more evidence'),

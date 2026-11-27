@@ -21,7 +21,7 @@ export function AiInfraRunForm({
 }) {
   const t = useTranslate()
   const [goal, setGoal] = useState('')
-  const [facts, setFacts] = useState('')
+  const [notes, setNotes] = useState('')
   const [designRoute, setDesignRoute] = useState<DesignRoute>('single')
   const [template, setTemplate] = useState<NonNullable<AiInfraCreate['template']>>('vllm')
   const [opusProvider, setOpusProvider] =
@@ -84,7 +84,7 @@ export function AiInfraRunForm({
           void onCreate({
             workspaceId,
             goal: goal.trim(),
-            facts: facts.trim() || undefined,
+            facts: notes.trim() || undefined,
             designRoute,
             opusProvider,
             template,
@@ -100,22 +100,24 @@ export function AiInfraRunForm({
           required
           value={goal}
           onChange={(event) => setGoal(event.target.value)}
-          placeholder={t(
-            'aiInfra.goalHint',
-            'Which inference workload or bottleneck do you want to investigate?'
-          )}
+          placeholder={t('aiInfra.goalHint', 'What should Gemini explore or help you investigate?')}
         />
       </div>
       <div className="space-y-2">
-        <Label htmlFor="infra-facts">{t('aiInfra.facts', 'Shared evidence')}</Label>
+        <Label htmlFor="infra-facts">
+          {t('aiInfra.facts', 'Starting notes for Gemini (optional)')}
+        </Label>
+        <p id="infra-facts-hint" className="text-xs text-muted-foreground">
+          {t(
+            'aiInfra.factsHint',
+            'Gemini will draft a shared brief. You can reply with corrections or confirm the brief to start research.'
+          )}
+        </p>
         <Textarea
           id="infra-facts"
-          value={facts}
-          onChange={(event) => setFacts(event.target.value)}
-          placeholder={t(
-            'aiInfra.factsHint',
-            'Workload, hardware, source references and constraints shared with the authors.'
-          )}
+          aria-describedby="infra-facts-hint"
+          value={notes}
+          onChange={(event) => setNotes(event.target.value)}
         />
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
@@ -260,7 +262,7 @@ export function AiInfraRunForm({
         </div>
       )}
       <Button type="submit" disabled={!goal.trim() || !sshValid || busy}>
-        {t('aiInfra.start', 'Start run')}
+        {t('aiInfra.start', 'Discuss shared facts with Gemini')}
       </Button>
     </form>
   )

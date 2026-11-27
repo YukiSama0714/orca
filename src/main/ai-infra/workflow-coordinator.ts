@@ -15,7 +15,10 @@ export async function prepareLocalCoordinator(
   opusProvider: 'antigravity' | 'claude'
 ) {
   const routes = new Map<'antigravity' | 'claude' | 'codex', { id: string; roles: string }[]>([
-    ['antigravity', [{ id: 'gemini-4-neon', roles: 'Research and independent design' }]],
+    [
+      'antigravity',
+      [{ id: 'gemini-4-neon', roles: 'Shared facts, research and independent design' }]
+    ],
     [
       'codex',
       [

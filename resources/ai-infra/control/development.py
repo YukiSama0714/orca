@@ -9,6 +9,7 @@ import review_verdict
 from admission import require, safe_file
 
 ROLES = {
+    "facts": ("gemini", "facts", {}, []),
     "gemini_draft": ("gemini", "independent-proposal", {}, []),
     "opus_draft": ("opus", "independent-proposal", {}, []),
     "design": (
@@ -69,6 +70,7 @@ REQUIRED["implementation"] = ("candidate-patch",)
 REQUIRED["candidate_verification"] = ("verification-log",)
 REVIEWED = {"design_review": "design", "code_review": "candidate"}
 INSTRUCTIONS = {
+    "facts": "根据用户目标、已有材料和最近一次答复，按 inputs/role.md 交付共享事实草稿和单独的澄清问题。",
     "gemini_draft": "仅根据冻结的中性事实与已批目标独立起草。给出假设、备选办法、可证伪预测、取舍与实验。原稿放入 report.md。",
     "opus_draft": "仅根据冻结的中性事实与已批目标独立起草。给出假设、备选办法、可证伪预测、取舍与实验。原稿放入 report.md。",
     "design": "撰写可实现、可验证的方案，并提供 out/verify.py，由独立方案审核者一起审核。脚本以 ORCA_SOURCE_ROOT 为候选目录，接受与基线一样的 --facts、--mode、--out、--run、--task、--dispatch，写含 status、mode、identity 及实际验证数据的 JSON。若有两份封存草稿，列出采纳和舍弃的提议。对 previous_design_review 中每个未结 ID 在 responses 写 {id,response}。",
@@ -146,6 +148,13 @@ def validate(spec, work, done, store):
     if kind not in ROLES:
         return {}
     hand = json.loads(safe_file(work, "handoff.json").read_bytes())
+    if kind == "facts":
+        brief = safe_file(work, "report.md").read_bytes().decode("utf-8")
+        questions = hand.get("questions", "")
+        require(len(brief) <= 120000, "shared facts exceed the brief size limit")
+        require(isinstance(questions, str) and len(questions) <= 24000,
+                "questions must be a short text field in handoff.json")
+        return {}
 
     def parent(key):
         ref = spec["parents"][key]
