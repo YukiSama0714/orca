@@ -1,0 +1,17 @@
+import { useTranslate } from '@/i18n/use-translate'
+
+export function useAiInfraDecisionLabels(): Record<string, string> {
+  const t = useTranslate()
+  return {
+    approve: t('aiInfra.approve', 'Approve the topic and budget'),
+    develop: t('aiInfra.develop', 'Invest in development'),
+    supplement: t('aiInfra.supplement', 'Request more evidence'),
+    stop: t('aiInfra.stop', 'Stop this run'),
+    deliver: t('aiInfra.deliver', 'Accept delivery'),
+    revise: t('aiInfra.revise', 'Return for revision'),
+    archive: t('aiInfra.archive', 'Archive the run'),
+    retry: t('aiInfra.retryIsolation', 'Retry isolation checks'),
+    dual: t('aiInfra.dual', 'Independent Gemini and Opus proposals'),
+    single: t('aiInfra.single', 'Opus design')
+  }
+}

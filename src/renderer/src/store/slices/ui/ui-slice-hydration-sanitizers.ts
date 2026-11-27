@@ -1,3 +1,4 @@
+import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import { isProjectGroupHookTrustKey } from '../../../../../shared/workspace-setup/hooks/workspace-hook-owner'
 import { normalizeExplorerDisplayRootByWorktree } from '../../../../../shared/file-listing/file-explorer-display-root'
 import type { AppState } from '../../types'
@@ -175,7 +176,7 @@ export function sanitizeWorkspaceCleanupDismissals(
 
 export function sanitizeHydratedActiveView(value: PersistedUIState['activeView']): TopLevelView {
   // Why: older data (pre-activeView) or a view a different build doesn't have falls back to terminal rather than rendering nothing.
-  if (!isTopLevelView(value)) {
+  if (!isTopLevelView(value) || (value === 'ai-infra' && !getAiInfraDesktop())) {
     return 'terminal'
   }
   return value

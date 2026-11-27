@@ -106,6 +106,7 @@ import {
   handleMainProcessPreflightFailure
 } from './main-process-preflight-failure'
 import { ensureWindowsAppDataPath } from './windows-startup/windows-app-data-path'
+import { IS_ORCA_PLUS } from '../../shared/app-lifecycle/identity/desktop-flavor'
 
 export type MainProcessPreflightOptions = {
   focusExistingWindow: (request: { background?: boolean }) => void
@@ -152,9 +153,10 @@ function initializeMainProcessPreflight(options: MainProcessPreflightOptions): b
     reserveServeStdoutForReadiness()
   }
   state.devInstanceIdentity = getDevInstanceIdentity(isDev)
-  state.devAgentHookEndpointNamespace = state.devInstanceIdentity.isDev
-    ? state.devInstanceIdentity.appUserModelId
-    : undefined
+  state.devAgentHookEndpointNamespace =
+    state.devInstanceIdentity.isDev || IS_ORCA_PLUS
+      ? state.devInstanceIdentity.appUserModelId
+      : undefined
   state.desktopActivationGate = createServeDesktopActivationGate({
     // Hold activation until the startup window exists; early second-instance activation otherwise opens a duplicate and aborts launch.
     initialState: 'initializing',

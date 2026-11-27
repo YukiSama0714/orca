@@ -1,3 +1,5 @@
+import { IS_ORCA_PLUS } from '../shared/app-lifecycle/identity/desktop-flavor'
+import { aiInfraApi } from './api/ai-infra/ai-infra-bridge'
 import { contextBridge, ipcRenderer } from 'electron'
 import { HIDDEN_WINDOW_FRAME_PUMP_STOP_CHANNEL } from '../shared/app-lifecycle/windows/hidden-window-frame-pump'
 import { installHiddenWindowFramePump } from './renderer/hidden-window-frame-pump'
@@ -113,6 +115,7 @@ const telemetryGetConsentStateApi: PreloadApi['telemetryGetConsentState'] = () =
   ipcRenderer.invoke('telemetry:getConsentState')
 
 const api = {
+  ...(IS_ORCA_PLUS ? { aiInfra: aiInfraApi } : {}),
   app: appApi,
   orcaProfiles: orcaProfilesApi,
   platform: platformApi,

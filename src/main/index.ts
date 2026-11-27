@@ -1,5 +1,6 @@
 import { app, clipboard, dialog, type BrowserWindow } from 'electron'
 import { isRoutedOrcaDeepLink } from './startup/open-routing/orca-deep-link-url'
+import { IS_ORCA_PLUS, normalizeDesktopLink } from '../shared/app-lifecycle/identity/desktop-flavor'
 import { createMacAppActivationHandler } from './window/activation/macos-app-activation'
 import {
   isBackgroundLaunch,
@@ -101,8 +102,9 @@ function publishDeepLink(link: DeepLink): void {
 }
 
 function requestDesktopActivation(argv: readonly string[] = []): void {
-  state.deepLinks.capture(argv, publishDeepLink)
-  state.pluginInstallLinks.capture(argv, (link) => {
+  const links = argv.map(normalizeDesktopLink)
+  state.deepLinks.capture(links, publishDeepLink)
+  state.pluginInstallLinks.capture(links, (link) => {
     state.mainWindow?.webContents.send('ui:openPluginInstallLink', link)
   })
   state.osOpenedDocuments.capture(argv, publishOsOpenedDocuments)
@@ -181,7 +183,8 @@ if (preflightReady) {
     void readWslInstallation()
   }
   app.on('open-url', (event, url) => {
-    if (!state.deepLinks.accepts(url) && !isRoutedOrcaDeepLink(url)) {
+    const link = normalizeDesktopLink(url)
+    if (!state.deepLinks.accepts(link) && !isRoutedOrcaDeepLink(link)) {
       return
     }
     event.preventDefault()
@@ -202,8 +205,9 @@ if (preflightReady) {
     platform: process.platform,
     desktopLaunch: !state.isServeMode && !isBackgroundLaunch() && !isOrcadSidecarLaunch()
   })
-  state.deepLinks.capture(process.argv)
-  state.pluginInstallLinks.capture(process.argv)
+  const launchLinks = process.argv.map(normalizeDesktopLink)
+  state.deepLinks.capture(launchLinks)
+  state.pluginInstallLinks.capture(launchLinks)
   // The first renderer pulls on mount; nothing listens this early.
   state.osOpenedDocuments.capture(process.argv)
   registerMainProcessIpcHandlers()
@@ -215,6 +219,14 @@ if (preflightReady) {
         openMainWindow,
         handleMacAppActivation
       })
+      if (IS_ORCA_PLUS && !state.isServeMode) {
+        void state.firstWindowStartupServicesReady
+          .then(() => import('./ai-infra/workflow-service'))
+          .then(({ resumeWorkflowMonitor }) => resumeWorkflowMonitor())
+          .catch((error: unknown) =>
+            console.warn('[AI Infra] Could not resume research runs', error)
+          )
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       const message =

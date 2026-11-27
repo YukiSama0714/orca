@@ -36,6 +36,43 @@
       "updateRequired": "OpenCode cannot safely start with a chosen model on this version. Update OpenCode to a supported release, or omit the model choice."
     }
   },
+  "aiInfra": {
+    "phase": {
+      "G1": "G1 · Topic and metrics",
+      "G2": "G2 · Development decision",
+      "G3": "G3 · Delivery decision",
+      "archive": "Archived",
+      "archived": "Archived",
+      "assessment": "Delivery assessment",
+      "awaiting_decision": "Awaiting your decision",
+      "baseline": "Baseline measurement",
+      "blocked": "Blocked",
+      "candidate_checks": "Candidate review and validation",
+      "candidate_verification": "Independent validation",
+      "code_review": "Independent code review",
+      "completed": "Completed",
+      "deliver": "Delivered",
+      "design": "Implementation design",
+      "design_review": "Implementation design review",
+      "gemini_draft": "Independent Gemini proposal",
+      "implementation": "Implementation",
+      "isolation": "Draft isolation",
+      "metrics": "Metrics and trade-offs",
+      "opus_draft": "Independent Opus proposal",
+      "plan": "Baseline experiment design",
+      "ready": "Queued",
+      "rejected": "Returned",
+      "replication": "Independent replication",
+      "research": "Topic research",
+      "review": "Baseline design review",
+      "review_budget": "Another review round",
+      "running": "Running",
+      "sealed": "Sealed",
+      "stop": "Stopped",
+      "stopped": "Stopped",
+      "supplement": "Additional evidence"
+    }
+  },
   "aiVault": {
     "scanIssues": {
       "invalidResultsSkipped_one": "Skipped {{count}} invalid Agent Session History result entry.",

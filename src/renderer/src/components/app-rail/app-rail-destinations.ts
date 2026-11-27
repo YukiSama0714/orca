@@ -1,3 +1,4 @@
+import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import type { AppState } from '@/store/types'
 import { useAppStore } from '@/store/index'
 import {
@@ -17,6 +18,7 @@ const DESTINATION_VISIBLE: Record<
   (settings: AppState['settings']) => boolean
 > = {
   tasks: (settings) => settings?.showTasksButton !== false,
+  'ai-infra': () => Boolean(getAiInfraDesktop()),
   automations: shouldShowAutomationsButton,
   artifacts: shouldShowArtifactsButton,
   skills: shouldShowSkillsButton,
@@ -25,7 +27,7 @@ const DESTINATION_VISIBLE: Record<
 
 // The settings Settings' "Show … button" switches write, so Customize persists through the same path.
 const DESTINATION_SETTING: Record<
-  AppRailDestinationId,
+  Exclude<AppRailDestinationId, 'ai-infra'>,
   | 'showTasksButton'
   | 'showAutomationsButton'
   | 'showArtifactsButton'
@@ -40,12 +42,16 @@ const DESTINATION_SETTING: Record<
 }
 
 /** Show or hide a rail page. Like Settings' switch, hiding the current page leaves it open; only the button goes. */
-export function setRailDestinationShown(id: AppRailDestinationId, shown: boolean): void {
+export function setRailDestinationShown(
+  id: Exclude<AppRailDestinationId, 'ai-infra'>,
+  shown: boolean
+): void {
   void useAppStore.getState().updateSettings({ [DESTINATION_SETTING[id]]: shown })
 }
 
 const DESTINATION_OPEN: Record<AppRailDestinationId, (state: AppState) => void> = {
   tasks: (state) => state.openTaskPage(),
+  'ai-infra': (state) => state.openAiInfraPage(),
   automations: (state) => state.openAutomationsPage(),
   artifacts: (state) => state.openArtifactsPage(),
   skills: (state) => state.openSkillsPage(),

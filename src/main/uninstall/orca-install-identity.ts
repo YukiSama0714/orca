@@ -1,6 +1,7 @@
 import { access, readdir, readFile } from 'node:fs/promises'
 import { basename, dirname, join, posix, win32 } from 'node:path'
 import type { OrcaUninstallInstallKind } from '../../shared/uninstall/orca-uninstall-types'
+import { IS_ORCA_PLUS } from '../../shared/app-lifecycle/identity/desktop-flavor'
 
 export type OrcaInstallIdentity = {
   installKind: OrcaUninstallInstallKind
@@ -125,7 +126,8 @@ export async function resolveOrcaInstallIdentity(
       return { ...none, installKind: 'unknown', appPath: null, otherOrcaBuildName }
     }
     // A cask installs into /Applications; a copy elsewhere is the user's own.
-    const cask = dirname(appPath) === '/Applications' ? await homebrewCask(input) : null
+    const cask =
+      !IS_ORCA_PLUS && dirname(appPath) === '/Applications' ? await homebrewCask(input) : null
     return cask
       ? {
           installKind: 'mac-homebrew',

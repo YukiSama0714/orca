@@ -1,4 +1,8 @@
 import { app } from 'electron'
+import {
+  IS_ORCA_PLUS,
+  MAC_PROFILE_DIRECTORY
+} from '../../shared/app-lifecycle/identity/desktop-flavor'
 import { installBestEffortSocketTypeOfService } from '../network/best-effort-socket-type-of-service'
 import { guardExternalOpensInE2E } from './testing/e2e-external-open-guard'
 import { quitProcess } from './quit/process-quit-request'
@@ -220,6 +224,9 @@ export function configureDevUserDataPath(isDev: boolean): void {
   }
 
   if (!isDev) {
+    if (IS_ORCA_PLUS && !app.commandLine.hasSwitch('user-data-dir')) {
+      app.setPath('userData', join(app.getPath('appData'), MAC_PROFILE_DIRECTORY))
+    }
     return
   }
   const overrideUserDataPath = process.env.ORCA_DEV_USER_DATA_PATH

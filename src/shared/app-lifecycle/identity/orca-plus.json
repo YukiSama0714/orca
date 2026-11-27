@@ -1,0 +1,7 @@
+{
+  "productName": "Orca_plus",
+  "appId": "com.yukisama0714.orca-plus",
+  "scheme": "orca-plus",
+  "profileDirectory": "orca-plus",
+  "cliCommand": "orca-plus"
+}

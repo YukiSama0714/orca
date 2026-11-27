@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import plus from '../../../../src/shared/app-lifecycle/identity/orca-plus.json' with { type: 'json' }
 import { MACOS_DEPLOYMENT_TARGET } from '../posix/build-provider-exec.mjs'
 
 const repoRoot = path.resolve(import.meta.dirname, '../../../..')
@@ -15,7 +16,10 @@ const entitlementsPath = path.join(
   'build',
   'entitlements.computer-use.mac.plist'
 )
-const bundleId = process.env.ORCA_COMPUTER_MACOS_BUNDLE_ID ?? 'com.stablyai.orca.computer-use'
+const ownerBundleId = process.env.ORCA_DESKTOP_FLAVOR === 'plus' ? plus.appId : null
+const bundleId =
+  process.env.ORCA_COMPUTER_MACOS_BUNDLE_ID ??
+  `${ownerBundleId ?? 'com.stablyai.orca'}.computer-use`
 const displayName = 'Orca Computer Use'
 const signingIdentity = resolveSigningIdentity()
 const universalTriples = ['arm64-apple-macosx', 'x86_64-apple-macosx']
@@ -130,6 +134,7 @@ function infoPlist() {
   <string>orca-computer-use-macos</string>
   <key>CFBundleIdentifier</key>
   <string>${escapePlist(bundleId)}</string>
+  ${ownerBundleId ? `<key>OrcaOwningBundleIdentifier</key><string>${escapePlist(ownerBundleId)}</string>` : ''}
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleIconFile</key>

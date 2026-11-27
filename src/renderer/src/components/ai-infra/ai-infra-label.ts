@@ -1,0 +1,42 @@
+import type { Translate } from '@/i18n/use-translate'
+
+const workflowLabels: Record<string, string> = {
+  G1: 'G1 · Topic and metrics',
+  G2: 'G2 · Development decision',
+  G3: 'G3 · Delivery decision',
+  isolation: 'Draft isolation',
+  review_budget: 'Another review round',
+  research: 'Topic research',
+  metrics: 'Metrics and trade-offs',
+  plan: 'Baseline experiment design',
+  review: 'Baseline design review',
+  baseline: 'Baseline measurement',
+  replication: 'Independent replication',
+  design: 'Implementation design',
+  design_review: 'Implementation design review',
+  implementation: 'Implementation',
+  code_review: 'Independent code review',
+  candidate_verification: 'Independent validation',
+  candidate_checks: 'Candidate review and validation',
+  assessment: 'Delivery assessment',
+  gemini_draft: 'Independent Gemini proposal',
+  opus_draft: 'Independent Opus proposal',
+  supplement: 'Additional evidence',
+  ready: 'Queued',
+  running: 'Running',
+  sealed: 'Sealed',
+  rejected: 'Returned',
+  awaiting_decision: 'Awaiting your decision',
+  blocked: 'Blocked',
+  completed: 'Completed',
+  archived: 'Archived',
+  stopped: 'Stopped',
+  stop: 'Stopped',
+  deliver: 'Delivered',
+  archive: 'Archived'
+}
+
+export function workflowLabel(t: Translate, value: string): string {
+  const label = workflowLabels[value]
+  return label ? t(`aiInfra.phase.${value}`, label) : value
+}

@@ -1,3 +1,4 @@
+import type { AiInfraApi } from '../shared/ai-infra/workflow'
 import type {
   ClaudeAccountsApi,
   CodexAccountsApi,
@@ -97,6 +98,7 @@ import type {
 type Merged<T> = { [K in keyof T]: T[K] }
 
 export type PreloadApi = {
+  aiInfra?: AiInfraApi
   app: AppApi
   orcaProfiles: OrcaProfileApi
   platform: PlatformApi

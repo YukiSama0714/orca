@@ -5,6 +5,19 @@ import { appendAutomationsPageEntry } from './automations-page-history'
 
 export function createUiViewActions(set: UISliceSet, get: UISliceGet): Partial<UISlice> {
   return {
+    openAiInfraPage: () => {
+      get().recordViewVisit('ai-infra')
+      set((state) => ({
+        activeView: 'ai-infra',
+        previousViewBeforeAiInfra:
+          state.activeView === 'ai-infra' ? state.previousViewBeforeAiInfra : state.activeView
+      }))
+    },
+    closeAiInfraPage: () =>
+      set((state) => ({
+        activeView: state.previousViewBeforeAiInfra,
+        worktreeNavHistoryIndex: rewindHistoryIndexPastView(state, 'ai-infra')
+      })),
     openActivityPage: () => {
       set((state) => ({
         activeView: 'activity',

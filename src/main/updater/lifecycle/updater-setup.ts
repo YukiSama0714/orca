@@ -1,5 +1,5 @@
-import { app, powerMonitor } from 'electron'
-import type { BrowserWindow } from 'electron'
+import { app, powerMonitor, type BrowserWindow } from 'electron'
+import { IS_ORCA_PLUS } from '../../../shared/app-lifecycle/identity/desktop-flavor'
 import type { ReleaseBuild, ReleaseChannel } from '../../../shared/updater/release-channel'
 import type { ReleaseBuildListOptions } from '../releases/updater-release-build-cache'
 import {
@@ -130,7 +130,7 @@ export class UpdaterSetup extends UpdaterDownloadInstall {
     channel: ReleaseChannel,
     options?: ReleaseBuildListOptions
   ): Promise<ReleaseBuild[]> {
-    return super.listAvailableReleaseBuilds(channel, options)
+    return IS_ORCA_PLUS ? [] : super.listAvailableReleaseBuilds(channel, options)
   }
 
   dismissNudge(): void {
@@ -170,7 +170,7 @@ export class UpdaterSetup extends UpdaterDownloadInstall {
       this.sendErrorStatus(`The server update did not complete: ${serveHandoffFailure}`, true)
     }
 
-    if (!app.isPackaged) {
+    if (!app.isPackaged || IS_ORCA_PLUS) {
       return
     }
 

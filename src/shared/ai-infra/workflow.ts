@@ -1,0 +1,99 @@
+import { z } from 'zod'
+import { lazyZodSchema } from '../schema/lazy-zod-schema'
+
+export const aiInfraSsh = lazyZodSchema(() =>
+  z.strictObject({
+    host: z.string().max(512),
+    savedId: z.string().max(200).optional(),
+    port: z.number().int().min(1).max(65535).optional(),
+    workdir: z.string().min(1).max(4096),
+    python: z.string().max(4096).optional(),
+    sourceRoot: z.string().max(4096).optional()
+  })
+)
+
+const routes = ['single', 'dual', 'strict'] as const
+
+export const aiInfraCreate = lazyZodSchema(() =>
+  z.strictObject({
+    workspaceId: z.string().min(1).max(8192),
+    goal: z.string().trim().min(1).max(24000),
+    facts: z.string().max(120000).optional(),
+    designRoute: z.enum(routes),
+    ssh: aiInfraSsh.optional(),
+    opusProvider: z.enum(['claude', 'antigravity']).optional(),
+    template: z.enum(['vllm', 'fcfs']).optional()
+  })
+)
+
+export const aiInfraDecision = lazyZodSchema(() =>
+  z.strictObject({
+    gate: z.string().min(1).max(100),
+    token: z.string().min(1).max(200),
+    decision: z.string().min(1).max(100),
+    note: z.string().max(24000).optional(),
+    criteria: z.string().max(24000).optional(),
+    repository: z.string().max(8192).optional(),
+    commit: z
+      .string()
+      .regex(/^[0-9a-f]{7,64}$/i)
+      .optional(),
+    designRoute: z.enum(routes).optional()
+  })
+)
+
+export const aiInfraRun = lazyZodSchema(() =>
+  z.object({
+    id: z.string(),
+    workspaceId: z.string(),
+    goal: z.string(),
+    status: z.string(),
+    phase: z.string(),
+    updatedAt: z.string(),
+    location: z.string(),
+    error: z.string().optional(),
+    gate: z.object({ id: z.string(), token: z.string(), choices: z.array(z.string()) }).optional(),
+    decisions: z
+      .array(
+        z.object({
+          id: z.string(),
+          gate: z.string(),
+          decision: z.string(),
+          note: z.string(),
+          criteria: z.string().optional(),
+          commit: z.string().optional(),
+          at: z.string().optional(),
+          subjects: z.record(z.string(), z.string())
+        })
+      )
+      .optional(),
+    stages: z.array(
+      z.object({
+        id: z.string(),
+        role: z.string(),
+        model: z.string(),
+        provider: z.string().optional(),
+        status: z.string(),
+        session: z.string().optional(),
+        dispatchId: z.string().optional(),
+        artifacts: z.array(z.string())
+      })
+    )
+  })
+)
+
+export type AiInfraRun = z.infer<typeof aiInfraRun>
+export type AiInfraStage = AiInfraRun['stages'][number]
+export type AiInfraCreate = z.infer<typeof aiInfraCreate>
+export type AiInfraSsh = z.infer<typeof aiInfraSsh>
+export type AiInfraDecision = z.infer<typeof aiInfraDecision>
+
+export type AiInfraApi = {
+  list(workspaceId: string): Promise<AiInfraRun[]>
+  get(id: string): Promise<AiInfraRun>
+  create(input: AiInfraCreate): Promise<AiInfraRun>
+  advance(id: string): Promise<AiInfraRun>
+  decide(id: string, input: AiInfraDecision): Promise<AiInfraRun>
+  readArtifact(id: string, stageId: string, name: string): Promise<string>
+  probe(target: AiInfraSsh): Promise<{ hostname: string; python: string }>
+}

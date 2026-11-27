@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="1690" viewBox="0 0 1060 1690" role="img" aria-labelledby="tit desc">
+<title id="tit">Orca_plus 的 AI Infra 工作流</title><desc id="desc">三个用户决策、两次独立审案、基线复验和候选并行验收。箭头标出实际返工方向。</desc>
+<defs><marker id="end" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4a4554"/></marker></defs>
+<style>text{font-family:"PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;fill:#24232d}.title{font-weight:650;font-size:37px}.node{font-size:23px;font-weight:610}.model{font-size:16px;fill:#544d64}.detail{font-size:16px}.cap{font-size:15px;fill:#625e6b}.edge{fill:none;stroke:#4a4554;stroke-width:1.8;marker-end:url(#end)}</style><rect width="100%" height="100%" fill="white"/>
+<text x="70" y="60" class="title">Orca_plus  /  AI Infra 工作流</text>
+<text x="72" y="95" class="model">vLLM 研究项目 · 从可测量的假设，到可复查的候选提交</text>
+<rect x="190" y="130" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="164" class="node">调研方向与指标</text>
+<text x="214" y="192" class="model">Gemini 4-Neon · GPT-6.2-Sol</text>
+<text x="214" y="215" class="detail">开源 PR 或 OS 机制 → 假设、目标指标与退化风险</text>
+<path class="edge" d="M546 229 V259"/>
+<rect x="190" y="262" width="712" height="98" fill="#fff4d6" stroke="#ab812d" stroke-width="1.6"/>
+<text x="214" y="296" class="node">G1　选题与预算</text>
+<text x="214" y="324" class="model">由你决定</text>
+<text x="214" y="347" class="detail">确认范围、验收条款、计算节点与预算</text>
+<path class="edge" d="M546 361 V391"/>
+<rect x="190" y="394" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="428" class="node">设计基线实验</text>
+<text x="214" y="456" class="model">Claude Opus 5.5</text>
+<text x="214" y="479" class="detail">单方案或同材料双方案 → 实验设计、脚本与自测</text>
+<path class="edge" d="M546 493 V523"/>
+<rect x="190" y="526" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="560" class="node">独立审核基线方案</text>
+<text x="214" y="588" class="model">GPT-6.2-Astra</text>
+<text x="214" y="611" class="detail">在自己的目录运行 smoke，核对对照和阻断项</text>
+<path class="edge" d="M546 625 V655"/>
+<rect x="190" y="658" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="692" class="node">运行基线与独立复验</text>
+<text x="214" y="720" class="model">两个独立的 GPT-6.2-Sol 会话</text>
+<text x="214" y="743" class="detail">各自冻结原始结果，按指标、负载和单位对账</text>
+<path class="edge" d="M546 757 V787"/>
+<rect x="190" y="790" width="712" height="98" fill="#fff4d6" stroke="#ab812d" stroke-width="1.6"/>
+<text x="214" y="824" class="node">G2　投入开发、补证或停止</text>
+<text x="214" y="852" class="model">由你决定</text>
+<text x="214" y="875" class="detail">查看两组结果、差异及成本，绑定开发基线</text>
+<path class="edge" d="M546 889 V919"/>
+<rect x="190" y="922" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="956" class="node">设计实现方案</text>
+<text x="214" y="984" class="model">Claude Opus 5.5</text>
+<text x="214" y="1007" class="detail">冻结方案、验证方法和回滚条件；可再次启用双案</text>
+<path class="edge" d="M546 1021 V1051"/>
+<rect x="190" y="1054" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="1088" class="node">独立审核实现方案</text>
+<text x="214" y="1116" class="model">GPT-6.2-Astra</text>
+<text x="214" y="1139" class="detail">批准绑定当前版本，阻断项按编号退回原作者</text>
+<path class="edge" d="M546 1153 V1183"/>
+<rect x="190" y="1186" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="1220" class="node">编码并冻结候选提交</text>
+<text x="214" y="1248" class="model">GPT-6.2-Sol</text>
+<text x="214" y="1271" class="detail">在本轮独立检出中开发，记录基线与候选 SHA</text>
+<path class="edge" d="M546 1285 V1315"/>
+<rect x="190" y="1318" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
+<text x="214" y="1352" class="node">并行审码与候选验证</text>
+<text x="214" y="1380" class="model">两个独立的 GPT-6.2-Sol 会话</text>
+<text x="214" y="1403" class="detail">分别审查代码、验证性能与正确性，绑定同一 SHA</text>
+<path class="edge" d="M546 1417 V1447"/>
+<rect x="190" y="1450" width="712" height="98" fill="#fff4d6" stroke="#ab812d" stroke-width="1.6"/>
+<text x="214" y="1484" class="node">G3　交付、返修或归档</text>
+<text x="214" y="1512" class="model">由你决定</text>
+<text x="214" y="1535" class="detail">候选、补丁、审码回执和验证结果随 Run 保存</text>
+<path class="edge" d="M190 571 H95 Q83 571 83 559 V456 Q83 444 95 444 H188"/>
+<rect x="71" y="489" width="119" height="26" fill="#f1f1f3"/>
+<text x="78" y="508" class="cap">原作者修订</text>
+<path class="edge" d="M190 1099 H95 Q83 1099 83 1087 V984 Q83 972 95 972 H188"/>
+<rect x="71" y="1017" width="119" height="26" fill="#f1f1f3"/>
+<text x="78" y="1036" class="cap">原作者修订</text>
+<path class="edge" d="M190 1363 H95 Q83 1363 83 1351 V1248 Q83 1236 95 1236 H188"/>
+<rect x="71" y="1281" width="119" height="26" fill="#f1f1f3"/>
+<text x="78" y="1300" class="cap">修改候选</text>
+<line x1="72" y1="1575" x2="988" y2="1575" stroke="#d9d5e0"/>
+<text x="72" y="1607" class="detail">双方案　Gemini 与 Opus 分开起草，两份回执齐全后交给 Opus 综合。</text>
+<text x="72" y="1637" class="detail">严格模式须通过双向文件和消息隔离实测。SSH 实验在本轮冻结的节点执行。</text>
+</svg>

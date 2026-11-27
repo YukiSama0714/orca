@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import type { AppIdentity } from '../../../shared/app-lifecycle/identity/app-identity'
-
-const BASE_APP_NAME = 'Orca'
-const BASE_APP_USER_MODEL_ID = 'com.stablyai.orca'
+import {
+  DESKTOP_NAME as BASE_APP_NAME,
+  DESKTOP_BUNDLE_ID as BASE_APP_USER_MODEL_ID
+} from '../../../shared/app-lifecycle/identity/desktop-flavor'
 const MAX_LABEL_LENGTH = 80
 
 export type DevInstanceIdentity = AppIdentity & {

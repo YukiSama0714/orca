@@ -66,6 +66,7 @@ function createDarkBuildMarkerPlugin(): Plugin {
 
 // Pin official skill installs to the bundled commit on every channel; main installs, renderer prints the command.
 const ORCA_BUILD_COMMIT_LITERAL = JSON.stringify(resolveBuildSourceCommit())
+const plusBuild = JSON.stringify(process.env.ORCA_DESKTOP_FLAVOR === 'plus')
 
 function createStartupDiagnosticsBanner(chunkName: string): string {
   return `
@@ -227,6 +228,7 @@ export const electronViteConfig: UserConfig = {
       }
     },
     define: {
+      ORCA_PLUS_BUILD: plusBuild,
       ORCA_BUILD_IDENTITY: ORCA_BUILD_IDENTITY_LITERAL,
       ORCA_POSTHOG_WRITE_KEY: ORCA_POSTHOG_WRITE_KEY_LITERAL,
       ORCA_DIAGNOSTICS_TOKEN_URL: ORCA_DIAGNOSTICS_TOKEN_URL_LITERAL,
@@ -244,6 +246,7 @@ export const electronViteConfig: UserConfig = {
     }
   },
   preload: {
+    define: { ORCA_PLUS_BUILD: plusBuild },
     build: {
       externalizeDeps: false,
       rollupOptions: { output: ONE_BYTE_UNMINIFIED_OUTPUT }
@@ -253,6 +256,7 @@ export const electronViteConfig: UserConfig = {
     // Shared node_modules installs must not share dependency optimization state across worktrees.
     cacheDir: resolve('.cache/vite/renderer'),
     define: {
+      ORCA_PLUS_BUILD: plusBuild,
       ORCA_BUILD_COMMIT: ORCA_BUILD_COMMIT_LITERAL,
       ...DARK_BUILD_DEFINES
     },

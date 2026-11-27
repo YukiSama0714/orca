@@ -1,4 +1,5 @@
 import { app } from 'electron'
+import { IS_ORCA_PLUS } from '../../../shared/app-lifecycle/identity/desktop-flavor'
 import { isMacInstallRequested } from '../mac-install/updater-mac-install'
 import { withUpdaterSpan } from '../../observability/instrumentation'
 import {
@@ -75,7 +76,7 @@ export abstract class UpdaterScheduling extends UpdaterCheckFailure {
     ) {
       return false
     }
-    if (!app.isPackaged) {
+    if (!app.isPackaged || IS_ORCA_PLUS) {
       this.sendStatus({ state: 'not-available' })
       return false
     }

@@ -39,11 +39,14 @@ export function getAppDataDir(env = process.env, platform = process.platform) {
 }
 
 export function getSharedDevUserDataPath(env = process.env, platform = process.platform) {
-  return path.join(getAppDataDir(env, platform), SHARED_DEV_PROFILE_DIR_NAME)
+  const name = env.ORCA_DESKTOP_FLAVOR === 'plus' ? 'orca-dev-plus' : SHARED_DEV_PROFILE_DIR_NAME
+  return path.join(getAppDataDir(env, platform), name)
 }
 
 export function getWorktreeDevProfilesRoot(env = process.env, platform = process.platform) {
-  return path.join(getAppDataDir(env, platform), WORKTREE_DEV_PROFILES_DIR_NAME)
+  const name =
+    env.ORCA_DESKTOP_FLAVOR === 'plus' ? 'orca-dev-plus-wt' : WORKTREE_DEV_PROFILES_DIR_NAME
+  return path.join(getAppDataDir(env, platform), name)
 }
 
 export function getWorktreeDevUserDataPath(

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { DEV_COMMAND_NAME, DEV_LAUNCHER_DIR } from '../installation/cli-install-constants'
+import { DEV_COMMAND_NAME, devCliLauncherPath } from '../installation/cli-install-constants'
 import {
   escapeWindowsBatchValue,
   isAbsoluteForPlatform
@@ -23,11 +23,7 @@ export async function ensureDevLauncher(args: {
     return null
   }
 
-  const launcherPath = join(
-    args.userDataPath,
-    ...DEV_LAUNCHER_DIR,
-    args.platform === 'win32' ? `${args.commandName}.cmd` : args.commandName
-  )
+  const launcherPath = devCliLauncherPath(args.userDataPath, args.platform, args.commandName)
   await mkdir(dirname(launcherPath), { recursive: true })
 
   // Why: dev builds lack the packaged resources/bin launcher, so generate one in userData to validate the flow.

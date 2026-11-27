@@ -10,6 +10,10 @@ const source = path.join(scriptDir, '../launch/orca-dev.mjs')
 const commandPath =
   process.platform === 'darwin' || process.platform === 'linux' ? '/usr/local/bin/orca-dev' : null
 
+if (process.env.ORCA_DESKTOP_FLAVOR === 'plus') {
+  process.exit(0)
+}
+
 if (!commandPath) {
   console.log('[orca-dev] Skipping global symlink (unsupported platform).')
   process.exit(0)

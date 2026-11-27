@@ -21,6 +21,7 @@ import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecy
 import type { StructuredAgentSessionHostDeps } from '../../../native-chat/agent-session-wire/host/structured-agent-session-host-types'
 import { OrcaRuntimeWithStartTuiIdleVisibleReadProbe } from '../../terminal/wait/terminal-wait-visible-probe'
 import {
+  createStructuredAgentEnvironmentResolvers,
   hostShellEnvironment,
   hostShellEnvironmentRevision
 } from '../environment/structured-agent-shell-environment'
@@ -68,6 +69,11 @@ export abstract class RuntimeStructuredAgentHost extends OrcaRuntimeWithStartTui
   async structuredAgentModelCatalog() {
     return (await ensureStructuredAgentModelCatalogOwner(this.structuredAgentCatalogDependencies()))
       .modelCatalog
+  }
+
+  structuredModelProbeContext() {
+    const deps = this.structuredAgentCatalogDependencies()
+    return { deps, environment: createStructuredAgentEnvironmentResolvers(deps) }
   }
 
   /** Read the setting live so turning it off stops every pending automatic continuation. */

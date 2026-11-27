@@ -1,6 +1,7 @@
 // PTY and structured children must reach this app's CLI regardless of global registration.
 import { delimiter, dirname, join } from 'node:path'
 import { getAppEnvironment, hasAppEnvironment } from '../../../shared/app-lifecycle/app-environment'
+import { IS_ORCA_PLUS } from '../../../shared/app-lifecycle/identity/desktop-flavor'
 import { readInheritedPath } from '../../ipc/pty/host-env/path'
 import { resolvePathEnvKey } from '../../pty/environment/windows-path-segment-merge'
 import { ensureLinuxTerminalOrcaCliShimDir } from './linux-terminal-orca-cli-shim'
@@ -74,7 +75,12 @@ export function prependOrcaCliDirToChildPath(
       ? `${bundledCliBin}${pathDelimiter}${inheritedPath}`
       : bundledCliBin
     // Why the native launcher on Windows: `orca.cmd` refuses message bodies cmd.exe would mangle.
-    return getBundledLauncherPath(platform, opts.resourcesPath)
+    const launcher = getBundledLauncherPath(platform, opts.resourcesPath)
+    if (IS_ORCA_PLUS && platform === 'darwin' && launcher) {
+      env.ORCA_CLI_COMMAND = launcher
+      env.ORCA_USER_DATA_PATH = opts.userDataPath
+    }
+    return launcher
   }
   return null
 }

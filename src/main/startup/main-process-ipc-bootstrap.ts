@@ -1,3 +1,5 @@
+import { IS_ORCA_PLUS } from '../../shared/app-lifecycle/identity/desktop-flavor'
+import { registerAiInfraHandlers } from '../ipc/ai-infra'
 import { readSessionWorkers } from '../runtime/rpc/methods/orchestration/worker/session-workers-method'
 import { ipcMain } from 'electron'
 import { ORCA_LAYOUT_OWNER_IS_MAIN } from '../../shared/workspace-layout/layout-owner-switch'
@@ -19,6 +21,9 @@ import {
 import { subscribeAgentSessionUploadRemoval } from '../native-chat/agent-session-attachments/agent-session-attachment-store-registry'
 
 export function registerMainProcessIpcHandlers(): void {
+  if (IS_ORCA_PLUS) {
+    registerAiInfraHandlers()
+  }
   ipcMain.handle('app:awaitFirstWindowStartupServices', async () => {
     await Promise.all([
       state.firstWindowStartupServicesReady,

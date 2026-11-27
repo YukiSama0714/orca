@@ -1,0 +1,39 @@
+{
+  "project": "vllm-project/vllm",
+  "commit": "f8b29fab414884206460fe63b983ca34fc6e3e9b",
+  "commit_url": "https://github.com/vllm-project/vllm/commit/f8b29fab414884206460fe63b983ca34fc6e3e9b",
+  "files": {
+    "vllm/v1/core/sched/request_queue.py": {
+      "sha256": "db8d25daf9580d581f18c6b631a6576dfaa7d1474398cd8dc4db1d29745c214d",
+      "git_blob": "0a0277eb56336f6baee1ee0ef16184ca8d131c06",
+      "bytes": 6997
+    },
+    "vllm/v1/request.py": {
+      "sha256": "462b356b603c5da5bcf685d2bd62822bcf0bf1a9a82b89234bbbe89b4da7955c",
+      "git_blob": "bbda79ad61477a63afda2331fa8091e93e6dc7d0",
+      "bytes": 19062
+    },
+    "vllm/v1/core/sched/scheduler.py": {
+      "sha256": "a5f6d65f6429188c56b4b051bf20cb7e12843f682d361496e1186b3e1cda942d",
+      "git_blob": "0373c647737867e8ca42ac5b8d15ea31c4f36637",
+      "bytes": 189217
+    },
+    "vllm/sampling_params.py": {
+      "sha256": "278a37e9b0a49219aa9160bcbe6a50b8c844c9636e3b06668af22eb654b30cf0",
+      "git_blob": "a1098e2d770254ada7fae44fa6cc7f9e66662e63",
+      "bytes": 66226
+    },
+    "LICENSE": {
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "git_blob": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "bytes": 11357
+    }
+  },
+  "public_entry": "vllm.v1.core.sched.request_queue.create_request_queue(SchedulingPolicy.FCFS)",
+  "caller": {
+    "file": "vllm/v1/core/sched/scheduler.py",
+    "name": "Scheduler.finish_requests",
+    "lines": [3150, 3199]
+  },
+  "license": "Apache-2.0"
+}

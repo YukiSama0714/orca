@@ -1,5 +1,6 @@
+import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import React from 'react'
-import { BookOpen, CalendarClock, EyeOff, Files, Search, Smartphone } from 'lucide-react'
+import { BookOpen, CalendarClock, Cpu, EyeOff, Files, Search, Smartphone } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from '@/store/index'
 import { cn } from '@/lib/class-names'
@@ -62,6 +63,7 @@ const SidebarNav = React.memo(function SidebarNav() {
   const openMobilePage = useAppStore((s) => s.openMobilePage)
   const openArtifactsPage = useAppStore((s) => s.openArtifactsPage)
   const openSkillsPage = useAppStore((s) => s.openSkillsPage)
+  const openAiInfraPage = useAppStore((s) => s.openAiInfraPage)
   const openModal = useAppStore((s) => s.openModal)
   const updateSettings = useAppStore((s) => s.updateSettings)
   const activeView = useAppStore((s) => s.activeView)
@@ -130,6 +132,22 @@ const SidebarNav = React.memo(function SidebarNav() {
         </span>
       </button>
       <SetupGuideSidebarEntry />
+      {getAiInfraDesktop() && !appRailVisible ? (
+        <button
+          type="button"
+          onClick={openAiInfraPage}
+          aria-current={activeView === 'ai-infra' ? 'page' : undefined}
+          className={cn(
+            'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] font-medium tracking-tight transition-colors',
+            activeView === 'ai-infra'
+              ? 'bg-worktree-sidebar-accent text-worktree-sidebar-accent-foreground'
+              : 'text-worktree-sidebar-foreground/60 hover:bg-worktree-sidebar-foreground/8'
+          )}
+        >
+          <Cpu className="size-4 shrink-0" strokeWidth={1.75} />
+          {t('aiInfra.title', 'AI Infra')}
+        </button>
+      ) : null}
       {appRailVisible ? null : <SidebarTaskNavButton />}
       {showArtifactsButton && !appRailVisible ? (
         <ContextMenu>

@@ -1,0 +1,331 @@
+"""Read and dispatch against the exact Orca runtime that owns this run."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import uuid
+
+from materials import digest, immutable
+
+MODELS = {
+    "gemini": ("antigravity", "gemini-4-neon"),
+    "opus": ("claude", "claude-opus-5-5"),
+    "sol": ("codex", "gpt-6.2-sol"),
+    "astra": ("codex", "gpt-6.2-astra"),
+}
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def save(path, value):
+    immutable(
+        path, (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    )
+
+
+class NotSent(RuntimeError):
+    pass
+
+
+def orca(command, *args):
+    launcher = os.environ.get("ORCA_CLI_COMMAND")
+    if (
+        not launcher
+        or not Path(launcher).is_absolute()
+        or Path(launcher).suffix.lower() in (".cmd", ".bat")
+    ):
+        raise NotSent(
+            "The workflow requires the native CLI launcher of this Orca installation"
+        )
+    try:
+        run = subprocess.run(
+            [
+                launcher,
+                "orchestration",
+                command,
+                "--environment",
+                "local",
+                *args,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=150,
+            env={**os.environ, "ORCA_BACKGROUND_LAUNCH": "1"},
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        raise NotSent(str(exc)) from exc
+    return result_or_raise(run)
+
+
+def result_or_raise(run):
+    try:
+        response = json.loads(run.stdout)
+    except ValueError as exc:
+        raise RuntimeError(
+            (run.stderr or run.stdout or "Orca returned no receipt")[-1600:]
+        ) from exc
+    if not response.get("ok"):
+        row = response.get("result") or {}
+        if row.get("dispatchId") and row.get("taskId"):
+            return row
+        err = response.get("error") or {}
+        data = err.get("data") or {}
+        reason = err.get("message") or str(response)
+        if data.get("requestSent") is False or data.get("effectsApplied") is False:
+            raise NotSent(reason[:1800])
+        raise RuntimeError(reason[:1800])
+    return response["result"]
+
+
+class NativeDriver:
+    def __init__(self, control, invoke=None):
+        self.invoke = invoke or orca
+        self.path = control / "native"
+        self.path.mkdir(exist_ok=True)
+        self.meta = load(control / "run-meta.json")
+
+    def file(self, stage, kind):
+        if not re.fullmatch("[a-zA-Z0-9_-]+", stage):
+            raise ValueError("invalid stage")
+        return self.path / (stage + "." + kind + ".json")
+
+    def dispatch(self, stage, route, prompt, dependencies, follow=None):
+        prior = self.file(stage, "start")
+        agent, model = MODELS[route]
+        if route == "opus":
+            agent = self.meta.get("opusProvider", "claude")
+            if agent not in ("claude", "antigravity"):
+                raise ValueError("Unrecognized Opus provider")
+        intent = self.file(stage, "intent")
+        body = {
+            "stage": stage,
+            "model": model,
+            "provider": agent,
+            "follow_up_of": follow,
+            "prompt_sha256": digest(prompt.read_bytes()),
+            "requestId": str(
+                uuid.uuid5(uuid.NAMESPACE_URL, self.meta["run"] + "/" + stage)
+            ),
+        }
+        if intent.exists():
+            recorded = load(intent)
+            if "provider" not in recorded and agent == MODELS[route][0]:
+                body.pop("provider")
+            if recorded != body:
+                raise ValueError("native intent changed")
+        if prior.exists():
+            if not intent.is_file():
+                raise ValueError("native dispatch has no original intent")
+            return load(prior)
+        unsent = self.file(stage, "not-sent")
+        if intent.exists() and not unsent.exists():
+            result = self.invoke("request-show", "--request", body["requestId"], "--full")
+            if result["state"] == "absent":
+                tasks = self.invoke("task-list", "--run", self.meta["run"], "--full")["tasks"]
+                matches = [
+                    j
+                    for j in tasks
+                    if j.get("dispatch_id")
+                    and j.get("spec") == prompt.read_text()
+                    and (j.get("task_title") == "AI Infra · " + stage or follow)
+                ]
+                if len(matches) == 1:
+                    j = matches[0]
+                    exact = self.invoke(
+                        "worker-show", "--dispatch", j["dispatch_id"], "--full"
+                    )["dispatch"]
+                    expected_parent = (
+                        self.status(follow)["dispatch"] if follow else None
+                    )
+                    if (exact["taskId"], exact["runId"], exact.get("followUpOf")) == (
+                        j["id"],
+                        self.meta["run"],
+                        expected_parent,
+                    ):
+                        recovered = {"dispatchId": j["dispatch_id"], "taskId": j["id"]}
+                        save(prior, recovered)
+                        return recovered
+            if result["state"] not in ("completed", "pending"):
+                raise RuntimeError(
+                    "Unsettled native launch; inspect request "
+                    + body["requestId"]
+                    + " ("
+                    + result["state"]
+                    + ")"
+                )
+        else:
+            save(intent, body)
+        common = [
+            "--run",
+            self.meta["run"],
+            "--from",
+            self.meta["terminal"],
+            "--retry-request",
+            body["requestId"],
+        ]
+        if unsent.exists():
+            unsent.unlink()
+        try:
+            if follow:
+                previous = self.status(follow)
+                if previous.get("native_status") != "completed":
+                    raise ValueError("original Dispatch is incomplete")
+                receipt = self.invoke(
+                    "send",
+                    *common,
+                    "--to",
+                    "dispatch:" + previous["dispatch"],
+                    "--subject",
+                    "AI Infra · " + stage,
+                    "--body-file",
+                    str(prompt),
+                )
+            else:
+                args = [
+                    "--worktree",
+                    "id:" + self.meta["workspaceId"],
+                    "--agent",
+                    agent,
+                    "--model",
+                    model,
+                    "--spec-file",
+                    str(prompt),
+                    "--task-title",
+                    "AI Infra · " + stage,
+                    "--keep-open",
+                ]
+                if agent in ("codex", "claude"):
+                    args += ["--effort", "medium"]
+                if dependencies:
+                    args += [
+                        "--deps",
+                        json.dumps([self.status(s)["task"] for s in dependencies]),
+                    ]
+                receipt = self.invoke("worker-start", *common, *args)
+        except NotSent:
+            save(unsent, body)
+            raise
+        if not receipt.get("dispatchId") or not receipt.get("taskId"):
+            raise RuntimeError(
+                "Native launch has no task/dispatch. Reconcile request "
+                + body["requestId"]
+            )
+        save(prior, receipt)
+        return receipt
+
+    def status(self, stage):
+        completed = self.file(stage, "done")
+        if completed.exists():
+            return load(completed)
+        start = load(self.file(stage, "start"))
+        task, dispatch = start["taskId"], start["dispatchId"]
+        observed = self.invoke("worker-show", "--dispatch", dispatch, "--full")
+        d = observed["dispatch"]
+        if not d or (d["id"], d["taskId"], d["runId"]) != (
+            dispatch,
+            task,
+            self.meta["run"],
+        ):
+            raise ValueError("native dispatch identity changed")
+        terminal = d.get("status")
+        if terminal in ("failed", "abandoned", "canceled", "cancelled", "stopped"):
+            raise RuntimeError(
+                "Native Dispatch " + dispatch + " ended: " + str(terminal)
+            )
+        if not d.get("completedAt"):
+            return {"state": "pending", "task": task, "dispatch": dispatch}
+        # Expand only on completed Dispatches, so newer unrelated mail cannot hide the receipt.
+        limit = 64
+        while True:
+            messages = self.invoke(
+                "inbox",
+                "--terminal",
+                "run:" + self.meta["run"],
+                "--limit",
+                str(limit),
+                "--full",
+            )["messages"]
+            found = []
+            for m in messages:
+                if m["type"] != "worker_done":
+                    continue
+                p = m.get("payload") or {}
+                if isinstance(p, str):
+                    p = json.loads(p)
+                if (p.get("taskId"), p.get("dispatchId")) == (task, dispatch):
+                    found.append((m, p))
+            if found:
+                break
+            if len(messages) < limit or limit >= 65536:
+                raise RuntimeError(
+                    "No matching worker_done found for completed Dispatch " + dispatch
+                )
+            limit *= 2
+        if len(found) != 1:
+            raise ValueError("ambiguous native completion")
+        m, p = found[0]
+        key = d.get("assigneePaneKey") or ""
+        sess = re.search(r"structured-agent-session-([0-9a-f-]{36})", key)
+        if not sess:
+            raise ValueError(
+                "A native structured chat is required to verify author identity; inspect "
+                + dispatch
+            )
+        job = next(
+            (
+                j
+                for j in self.invoke("task-list", "--run", self.meta["run"])["tasks"]
+                if j["id"] == task
+            ),
+            None,
+        )
+        if not job or job["status"] not in ("completed", "failed"):
+            return {"state": "await_native_settlement"}
+        original = load(self.file(stage, "intent"))
+        session = "orca_session_id:" + sess[1]
+        if original["follow_up_of"]:
+            old = self.status(original["follow_up_of"])
+            if (
+                session != old["session"]
+                or d.get("followUpOf") != old["dispatch"]
+                or old["task"] == task
+                or old["dispatch"] == dispatch
+            ):
+                raise ValueError("follow-up did not resume the original author")
+        route = (observed.get("worker") or {}).get("startOptions") or {}
+        launch = (route.get("launch") or {}).get("effective") or {}
+        effective = launch.get("model")
+        provider = launch.get("agent")
+        if original["follow_up_of"]:
+            # A resumed chat may report only part of its launch settings.
+            if effective is None:
+                effective = old["model"]
+            if provider is None:
+                provider = old.get("provider")
+        expected_provider = original.get("provider") or next(
+            agent for agent, model in MODELS.values() if model == original["model"]
+        )
+        if (effective, provider) != (original["model"], expected_provider):
+            raise ValueError(f"Unexpected native launch provider/model: {provider}/{effective}")
+        row = dict(
+            run=self.meta["run"],
+            stage=stage,
+            task=task,
+            dispatch=dispatch,
+            session=session,
+            native_status=job["status"],
+            model=effective,
+            provider=provider,
+            follow_up_of=d.get("followUpOf"),
+            mail_id=m["id"],
+            outcome=p.get("outcome"),
+            started_at=d.get("dispatchedAt"),
+            completed_at=d["completedAt"],
+        )
+        save(completed, row)
+        return row

@@ -12,34 +12,30 @@ function real_file() {
 	done
 	echo "$(cd -P "$(dirname "$source")" >/dev/null 2>&1 && pwd)/$(basename "$source")"
 }
+SELF="$(real_file "${BASH_SOURCE[0]}")"
+CONTENTS="$(dirname "$(dirname "$(dirname "$SELF")")")"
 SESSION_CLI="${ORCA_CLI_COMMAND:-}"
-if [[ $SESSION_CLI == /* ]] && [ "${ORCA_CLI_HANDOFF:-}" != "$SESSION_CLI" ] &&
+if [[ -x "$CONTENTS/MacOS/Orca_plus" && -x "$CONTENTS/Resources/bin/orca-plus" ]]; then
+	# Explicit Plus invocations always control this installation. Its own terminals may pin a named profile.
+	ELECTRON="$CONTENTS/MacOS/Orca_plus"
+	if [[ $SESSION_CLI == /* && -x "$SESSION_CLI" ]] &&
+		[[ "$(real_file "$SESSION_CLI")" == "$CONTENTS/Resources/bin/orca-plus" ]]; then
+		export ORCA_USER_DATA_PATH="${ORCA_USER_DATA_PATH:-${ORCA_PLUS_USER_DATA_PATH:-$HOME/Library/Application Support/orca-plus}}"
+	else
+		export ORCA_USER_DATA_PATH="${ORCA_PLUS_USER_DATA_PATH:-$HOME/Library/Application Support/orca-plus}"
+	fi
+	export ORCA_APP_EXECUTABLE="$ELECTRON"
+	export ORCA_CLI_COMMAND="$CONTENTS/Resources/bin/orca-plus"
+	unset ORCA_APP_EXECUTABLE_NEEDS_APP_ROOT
+elif [[ $SESSION_CLI == /* ]] && [ "${ORCA_CLI_HANDOFF:-}" != "$SESSION_CLI" ] &&
 	[ -f "$SESSION_CLI" ] && [ -x "$SESSION_CLI" ] &&
-	[ "$(real_file "$SESSION_CLI")" != "$(real_file "${BASH_SOURCE[0]}")" ]; then
+	[ "$(real_file "$SESSION_CLI")" != "$SELF" ]; then
 	export ORCA_CLI_HANDOFF="$SESSION_CLI"
 	exec "$SESSION_CLI" "$@"
+else
+	ELECTRON="$CONTENTS/MacOS/Orca"
 fi
 unset ORCA_CLI_HANDOFF
-
-function app_realpath() {
-	SOURCE=$1
-	while [ -h "$SOURCE" ]; do
-		DIR=$(dirname "$SOURCE")
-		SOURCE=$(readlink "$SOURCE")
-		[[ $SOURCE != /* ]] && SOURCE=$DIR/$SOURCE
-	done
-	SOURCE_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
-	echo "${SOURCE_DIR%%${SOURCE_DIR#*.app}}"
-}
-
-APP_PATH="$(app_realpath "${BASH_SOURCE[0]}")"
-if [ -z "$APP_PATH" ]; then
-	echo "Unable to determine Orca.app path from symlink: ${BASH_SOURCE[0]}"
-	exit 1
-fi
-
-CONTENTS="$APP_PATH/Contents"
-ELECTRON="$CONTENTS/MacOS/Orca"
 CLI="$CONTENTS/Resources/app.asar.unpacked/out/cli/index.js"
 
 export ORCA_NODE_OPTIONS="${NODE_OPTIONS-}"
