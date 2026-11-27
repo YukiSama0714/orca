@@ -14,6 +14,7 @@ from evidence import required_ids
 from materials import checked_name, digest, immutable, install_inputs, physical_subdir, tree_files
 import plan_head
 import development
+from comparison import IDENTITY_FIELDS
 import evidence
 
 REMOTE_KINDS = ('plan', 'review', 'baseline', 'replication', 'candidate_verification')
@@ -44,7 +45,11 @@ PROOF_GUIDE = {
 }
 
 
-INSTRUCTIONS['plan'] += ' 通用实验在 results.json 的 measurements 数组写 metric、cohort、unit、statistic 字符串和有限 value 数值，便于自动对账。FCFS 模板使用其原生六格格式。'
+PLAN_OUTPUT = {
+    'vllm': ' 本 Run 选定通用推理研究模板。results.json 的 measurements 数组包含 metric、cohort、unit、statistic 字符串和有限 value 数值。使用用户批准的负载规模和队列语义。',
+    'fcfs': ' 本 Run 选定 vLLM FCFS 取消微基准模板。依 inputs/facts/FCFS-CONTRACT.md 及随附模板脚本的六格协议生成 results.json。',
+    None: ' 通用实验在 results.json 的 measurements 数组写 metric、cohort、unit、statistic 字符串和有限 value 数值，便于自动对账。FCFS 模板使用其原生六格格式。',
+}
 ROLES.update(development.ROLES)
 INSTRUCTIONS.update(development.INSTRUCTIONS)
 evidence.REQUIRED.update(development.REQUIRED)
@@ -192,6 +197,13 @@ class Pilot:
                   stage=stage,run=data['meta']['run'],kind=kind,parents=refs,requires=requires,
                   goal_sha256=data['goal_sha256'],role_sha256=data['roles'][role],
                   files=['report.md','handoff.json','evidence.json',*extra_files],evidence_required=required_ids(kind))
+        if 'template' in data['meta']:
+            spec['template'] = data['meta']['template']
+            if kind in ('plan', 'review', 'baseline', 'replication'):
+                spec['result_contract'] = (
+                    {'array': 'measurements', 'identity_fields': list(IDENTITY_FIELDS), 'numeric_field': 'value'}
+                    if spec['template']=='vllm' else {'protocol': 'inputs/facts/FCFS-CONTRACT.md'}
+                )
         if data.get('execution_target_sha256'):
             spec['execution_target_sha256'] = data['execution_target_sha256']
             if kind in REMOTE_KINDS:
@@ -286,6 +298,8 @@ class Pilot:
                            '其他无法恢复的凭据报给协调器。')
         else:
             action = INSTRUCTIONS[kind]
+            if kind=='plan':
+                action += PLAN_OUTPUT[data['meta'].get('template')]
             if kind=='plan' and not correction.get('reuse/bench.py'):
                 action += ' 本次无已审脚本种子，根据冻结目标和事实设计。'
         if spec.get('execution_target_sha256') and kind in REMOTE_KINDS:

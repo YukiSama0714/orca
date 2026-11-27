@@ -7,11 +7,14 @@ from admission import require, safe_file
 from materials import digest
 
 
+IDENTITY_FIELDS = ("metric", "cohort", "unit", "statistic")
+
+
 def measurements(raw):
     rows = {}
     for sample in raw.get("measurements", []):
         require(isinstance(sample, dict), "invalid measurement entry")
-        key = tuple(sample.get(k) for k in ("metric", "cohort", "unit", "statistic"))
+        key = tuple(sample.get(k) for k in IDENTITY_FIELDS)
         require(
             all(isinstance(v, str) and v.strip() for v in key) and key not in rows,
             "missing or duplicate metric/cohort/unit/statistic",

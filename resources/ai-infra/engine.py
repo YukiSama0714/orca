@@ -137,6 +137,8 @@ def create(root, req):
     immutable(origin / "goal.md", req["goal"].encode())
     install_inputs(origin / "facts", facts_for(req))
     p = Pilot(root)
+    prior_lock = p.control / "input-lock.json"
+    freeze_template = not prior_lock.exists() or "template" in load(prior_lock)["meta"]
     p.initialize(
         {
             "workspace": req["workspace"],
@@ -144,6 +146,7 @@ def create(root, req):
             "run": req["runId"],
             "terminal": req["terminal"],
             "opusProvider": req["opusProvider"],
+            **({"template":req["template"]} if freeze_template else {}),
             **({"opusModel": req["opusModel"]} if "opusModel" in req else {}),
         },
         origin / "goal.md",

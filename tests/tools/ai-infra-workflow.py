@@ -207,6 +207,54 @@ class Recorder:
 
 
 class FullWorkflow(unittest.TestCase):
+    def test_fcfs_plan_binds_its_physical_protocol(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "run"
+            workspace = Path(folder) / "project"
+            workspace.mkdir()
+            engine.operate(
+                root,
+                "create",
+                {
+                    "id": "fcfs",
+                    "workspaceId": "workspace",
+                    "workspace": str(workspace),
+                    "goal": "FCFS baseline",
+                    "template": "fcfs",
+                    "runId": "run_fcfs",
+                    "terminal": "term_fixture",
+                },
+            )
+            pilot = Pilot(root)
+            native = Recorder()
+            with patch.object(Pilot, "transport", return_value=native):
+                for _ in ("research", "metrics"):
+                    state = engine.operate(root, "advance", {})
+                    native.finish(pilot, state["stages"][-1])
+                    state = engine.operate(root, "advance", {})
+                engine.operate(
+                    root,
+                    "decide",
+                    {
+                        "gate": "G1",
+                        "token": state["gate"]["token"],
+                        "decision": "approve",
+                        "criteria": "CPU only",
+                    },
+                )
+                state = engine.operate(root, "advance", {})
+            job = pilot.work / "jobs" / state["stages"][-1]["id"]
+            assignment = engine.load(job / "assignment.json")
+            self.assertEqual(assignment["template"], "fcfs")
+            self.assertEqual(
+                assignment["result_contract"],
+                {"protocol": "inputs/facts/FCFS-CONTRACT.md"},
+            )
+            self.assertEqual(
+                (job / assignment["result_contract"]["protocol"]).read_bytes(),
+                (BUNDLE / "experiments/fcfs/contract.md").read_bytes(),
+            )
+
     def test_invalid_submissions_return_to_original_session_after_human_decision(self):
         with tempfile.TemporaryDirectory() as folder:
             workspace = Path(folder) / "project"
@@ -338,6 +386,22 @@ class FullWorkflow(unittest.TestCase):
                             for r in s["stages"]
                         ):
                             continue
+                        if row["role"] in ("plan", "review", "baseline", "replication"):
+                            assignment = engine.load(Pilot(root).spec_file(row["id"]))
+                            self.assertEqual(assignment["template"], "vllm")
+                            self.assertEqual(
+                                assignment["result_contract"],
+                                {
+                                    "array": "measurements",
+                                    "identity_fields": [
+                                        "metric",
+                                        "cohort",
+                                        "unit",
+                                        "statistic",
+                                    ],
+                                    "numeric_field": "value",
+                                },
+                            )
                         decline = [row["role"]] if row["role"] in declines else []
                         if decline:
                             declines.remove(row["role"])
