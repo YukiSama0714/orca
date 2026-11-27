@@ -10,7 +10,7 @@ import uuid
 
 from admission import safe_file
 from materials import digest, immutable, tree_files
-from native_driver import MODELS, NativeDriver, load, result_or_raise, save
+from native_driver import model_route, NativeDriver, load, result_or_raise, save
 from ssh_target import destination, remote_path, ssh_argv
 from strict_endpoint import approved_outputs, boot_id, dircheck, packed, require, unpack
 
@@ -199,10 +199,12 @@ class Author:
         )
         jobs.chmod(0o700)
         dircheck(jobs)
+        meta = load(root / "control" / "run-meta.json")
+        expected_provider, model = model_route(meta, self.route)
         self.spec = load(job / "assignment.json")
         require(
             (self.spec["kind"], self.spec["stage"]) == (row["role"], self.stage)
-            and row["model"] == MODELS[self.route][1],
+            and row["model"] == model,
             "strict author assignment changed",
         )
         self.key = digest((self.spec["run"] + "/" + row["pair"]).encode())[:32]
@@ -212,10 +214,6 @@ class Author:
             self.ep["workdir"], ".orca-strict", self.key, self.stage
         )
         self.prompt = self.folder / (self.stage + ".txt")
-        selected_provider = load(root / "control" / "run-meta.json").get(
-            "opusProvider", "claude"
-        )
-        expected_provider = selected_provider if self.slot == "opus" else "antigravity"
         require(
             row.get("provider", expected_provider) == expected_provider,
             "provider differs from frozen route",
@@ -226,7 +224,8 @@ class Author:
                 run=self.ep["runId"],
                 terminal=self.ep["terminal"],
                 workspaceId=self.ep["workspaceId"],
-                opusProvider=selected_provider,
+                opusProvider=meta.get("opusProvider", "claude"),
+                **({"opusModel": meta["opusModel"]} if "opusModel" in meta else {}),
             ),
         )
         self.native = NativeDriver(self.folder, self.invoke)

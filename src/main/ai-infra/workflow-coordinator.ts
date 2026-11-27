@@ -9,7 +9,6 @@ import { mainProcessState } from '../startup/main-process-state'
 import { resolveOrchestrationCaller } from '../runtime/rpc/methods/orchestration/runs/run-scope'
 import { createBoundRun } from '../runtime/rpc/methods/orchestration/runs/runs'
 import { AGENT_MODEL_CATALOG_PICKER_WAIT_MS } from '../native-chat/agent-model-catalog/agent-model-catalog-listing-waiters'
-import { verifyClaudeLiteralModel } from './claude-literal-model-probe'
 
 export async function prepareLocalCoordinator(
   workspaceId: string,
@@ -25,9 +24,10 @@ export async function prepareLocalCoordinator(
       ]
     ]
   ])
+  const opusModel = opusProvider === 'claude' ? 'opus' : 'claude-opus-5-5'
   routes.set(opusProvider, [
     ...(routes.get(opusProvider) ?? []),
-    { id: 'claude-opus-5-5', roles: 'Baseline and implementation design' }
+    { id: opusModel, roles: 'Baseline and implementation design' }
   ])
   const runtime = mainProcessState.core.runtime
   if (!runtime) {
@@ -58,7 +58,7 @@ export async function prepareLocalCoordinator(
           listing.unavailable ||
           listing.origin === 'unknown' ||
           !ids ||
-          !listedModelDescribing(listing.models, ids, id)
+          (agent === 'claude' ? !ids.includes(id) : !listedModelDescribing(listing.models, ids, id))
       )
       const mode = await resolveWorkerStartModeOnHost(
         runtime,
@@ -74,21 +74,6 @@ export async function prepareLocalCoordinator(
           .map((m) => m.roles)
           .join(', ')}`
       }
-      if (!missing.length) {
-        return ''
-      }
-      if (
-        agent === 'claude' &&
-        missing.length === 1 &&
-        !listing.unavailable &&
-        ids &&
-        listing.origin !== 'unknown'
-      ) {
-        const exact = missing[0].id
-        if (await verifyClaudeLiteralModel(runtime, workspace, exact).catch(() => false)) {
-          return ''
-        }
-      }
       return missing.map(({ id, roles }) => [roles, agent, id].join(' / ')).join(', ')
     })
   )
@@ -99,7 +84,7 @@ export async function prepareLocalCoordinator(
         .join(' / ')}`
     )
   }
-  return { runtime, selector, workspace }
+  return { runtime, selector, workspace, opusModel }
 }
 
 export async function bindWorkflowRun(

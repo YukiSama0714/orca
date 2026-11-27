@@ -149,12 +149,15 @@ export function AiInfraRunForm({
       )}
       <div className="grid gap-4 sm:grid-cols-2">
         <AiInfraSelect
-          label={t('aiInfra.opusProvider', 'Opus 5.5 provider')}
+          label={t('aiInfra.opusProvider', 'Opus design model')}
           value={opusProvider}
           onChange={setOpusProvider}
           options={[
-            { value: 'claude', label: t('aiInfra.claude', 'Claude') },
-            { value: 'antigravity', label: t('aiInfra.antigravity', 'Antigravity') }
+            { value: 'claude', label: t('aiInfra.claude', 'Claude Code · opus') },
+            {
+              value: 'antigravity',
+              label: t('aiInfra.antigravity', 'Antigravity · claude-opus-5-5')
+            }
           ]}
         />
         <AiInfraSelect

@@ -9,6 +9,7 @@ BUNDLE = Path(__file__).resolve().parents[2] / "resources/ai-infra"
 sys.path.insert(0, str(BUNDLE))
 import engine
 import remote_experiment
+from native_driver import NativeDriver, model_route, save
 from pilot import Pilot
 from materials import digest
 
@@ -377,6 +378,76 @@ class FullWorkflow(unittest.TestCase):
                     )["text"],
                 )
                 self.assertEqual(len(s["stages"]), 23)
+
+
+class ProposalRoute(unittest.TestCase):
+    def test_claude_alias_checks_the_selected_name_and_retains_the_reported_model(self):
+        self.assertEqual(model_route({}, "opus"), ("claude", "claude-opus-5-5"))
+        with self.assertRaises(ValueError):
+            model_route({"opusProvider": "antigravity", "opusModel": "opus"}, "opus")
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            save(
+                control / "run-meta.json",
+                {
+                    "run": "r",
+                    "terminal": "t",
+                    "workspaceId": "w",
+                    "opusProvider": "claude",
+                    "opusModel": "opus",
+                },
+            )
+            launch = {
+                "requested": {"agent": "claude", "model": "opus"},
+                "effective": {"agent": "claude", "model": "custom/account-mapping"},
+            }
+
+            def invoke(command, *args):
+                if command == "worker-start":
+                    self.assertEqual(args[args.index("--model") + 1], "opus")
+                    return {"dispatchId": "d", "taskId": "t", "model": "opus"}
+                if command == "worker-show":
+                    return {
+                        "dispatch": {
+                            "id": "d",
+                            "taskId": "t",
+                            "runId": "r",
+                            "completedAt": "now",
+                            "assigneePaneKey": "structured-agent-session-00000000-1111-2222-aaaa-333333333333",
+                        },
+                        "worker": {"startOptions": {"launch": launch}},
+                    }
+                if command == "inbox":
+                    return {
+                        "messages": [
+                            {
+                                "id": "m",
+                                "type": "worker_done",
+                                "payload": {
+                                    "taskId": "t",
+                                    "dispatchId": "d",
+                                    "outcome": "succeeded",
+                                },
+                            }
+                        ]
+                    }
+                if command == "task-list":
+                    return {"tasks": [{"id": "t", "status": "completed"}]}
+                raise AssertionError(command)
+
+            driver = NativeDriver(control, invoke)
+            prompt = control / "prompt.txt"
+            prompt.write_text("Independent design")
+            driver.dispatch("draft", "opus", prompt, [])
+            launch["requested"]["model"] = "other"
+            with self.assertRaisesRegex(ValueError, "opus alias"):
+                driver.status("draft")
+            launch["requested"]["model"] = "opus"
+            completed = driver.status("draft")
+            self.assertEqual(
+                (completed["provider"], completed["model"], completed["resolvedModel"]),
+                ("claude", "opus", "custom/account-mapping"),
+            )
 
 
 class CandidateTransport(unittest.TestCase):

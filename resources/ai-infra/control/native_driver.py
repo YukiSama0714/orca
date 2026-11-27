@@ -17,6 +17,19 @@ MODELS = {
 }
 
 
+def model_route(meta, route):
+    provider, model = MODELS[route]
+    if route != "opus":
+        return provider, model
+    provider = meta.get("opusProvider", provider)
+    if provider not in ("claude", "antigravity"):
+        raise ValueError("Unrecognized Opus provider")
+    selected = meta.get("opusModel", model)
+    if selected != model and (provider, selected) != ("claude", "opus"):
+        raise ValueError("Unsupported Opus model selection")
+    return provider, selected
+
+
 def load(path):
     return json.loads(path.read_bytes())
 
@@ -96,11 +109,7 @@ class NativeDriver:
 
     def dispatch(self, stage, route, prompt, dependencies, follow=None):
         prior = self.file(stage, "start")
-        agent, model = MODELS[route]
-        if route == "opus":
-            agent = self.meta.get("opusProvider", "claude")
-            if agent not in ("claude", "antigravity"):
-                raise ValueError("Unrecognized Opus provider")
+        agent, model = model_route(self.meta, route)
         intent = self.file(stage, "intent")
         body = {
             "stage": stage,
@@ -238,7 +247,18 @@ class NativeDriver:
                 "Native Dispatch " + dispatch + " ended: " + str(terminal)
             )
         if not d.get("completedAt"):
-            return {"state": "pending", "task": task, "dispatch": dispatch}
+            pending = {"state": "pending", "task": task, "dispatch": dispatch}
+            turn = observed.get("turnReceipt") or {}
+            session = (d.get("processIncarnation") or "").removeprefix("structured:")
+            if (
+                (turn.get("task"), turn.get("dispatch"), turn.get("session")) == (task, dispatch, session)
+                and turn.get("kind") in ("waiting_worker_receipt", "provider_usage_limit")
+                and type(turn.get("endedAt")) is int and turn["endedAt"] > 0
+            ):
+                pending["wait"] = {"kind": turn["kind"], "endedAt": turn["endedAt"]}
+                if turn["kind"] == "provider_usage_limit" and type(turn.get("retryAt")) is int and turn["retryAt"] > 0:
+                    pending["wait"]["retryAt"] = turn["retryAt"]
+            return pending
         # Expand only on completed Dispatches, so newer unrelated mail cannot hide the receipt.
         limit = 64
         while True:
@@ -298,19 +318,28 @@ class NativeDriver:
             ):
                 raise ValueError("follow-up did not resume the original author")
         route = (observed.get("worker") or {}).get("startOptions") or {}
-        launch = (route.get("launch") or {}).get("effective") or {}
-        effective = launch.get("model")
-        provider = launch.get("agent")
+        launch = route.get("launch") or {}
+        request = launch.get("requested") or {}
+        actual = launch.get("effective") or {}
+        effective = actual.get("model")
+        provider = actual.get("agent")
         if original["follow_up_of"]:
             # A resumed chat may report only part of its launch settings.
             if effective is None:
-                effective = old["model"]
+                effective = old.get("resolvedModel", old["model"])
             if provider is None:
                 provider = old.get("provider")
         expected_provider = original.get("provider") or next(
             agent for agent, model in MODELS.values() if model == original["model"]
         )
-        if (effective, provider) != (original["model"], expected_provider):
+        alias = (expected_provider, original["model"]) == ("claude", "opus")
+        if alias:
+            selected = request.get("model")
+            if selected is None:
+                selected = old["model"] if original["follow_up_of"] else start.get("model")
+            if selected != "opus" or request.get("agent") not in (None, "claude") or provider != "claude":
+                raise ValueError("Native launch does not identify the requested Claude Code opus alias")
+        elif (effective, provider) != (original["model"], expected_provider):
             raise ValueError(f"Unexpected native launch provider/model: {provider}/{effective}")
         row = dict(
             run=self.meta["run"],
@@ -319,8 +348,9 @@ class NativeDriver:
             dispatch=dispatch,
             session=session,
             native_status=job["status"],
-            model=effective,
+            model=original["model"],
             provider=provider,
+            **({"resolvedModel": effective} if alias and effective and effective != "opus" else {}),
             follow_up_of=d.get("followUpOf"),
             mail_id=m["id"],
             outcome=p.get("outcome"),

@@ -72,10 +72,18 @@ export const aiInfraRun = lazyZodSchema(() =>
         id: z.string(),
         role: z.string(),
         model: z.string(),
+        resolvedModel: z.string().optional(),
         provider: z.string().optional(),
         status: z.string(),
         session: z.string().optional(),
         dispatchId: z.string().optional(),
+        wait: z
+          .object({
+            kind: z.enum(['waiting_worker_receipt', 'provider_usage_limit']),
+            endedAt: z.number(),
+            retryAt: z.number().optional()
+          })
+          .optional(),
         artifacts: z.array(z.string())
       })
     )

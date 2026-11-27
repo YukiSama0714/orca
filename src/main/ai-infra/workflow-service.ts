@@ -88,12 +88,19 @@ function schedule(run: AiInfraRun) {
   if (run.status !== 'running' || quitting || timers.has(run.id)) {
     return
   }
-  const timer = setTimeout(() => {
-    timers.delete(run.id)
-    void advanceWorkflow(run.id).catch((e: unknown) => {
-      reportFailures.set(run.id, e instanceof Error ? e.message : String(e))
-    })
-  }, 5000)
+  const active = run.stages.filter(
+    (stage) => stage.status === 'ready' || stage.status === 'running'
+  )
+  const pollingReceiptsOnly = active.length > 0 && active.every((stage) => stage.wait)
+  const timer = setTimeout(
+    () => {
+      timers.delete(run.id)
+      void advanceWorkflow(run.id).catch((e: unknown) => {
+        reportFailures.set(run.id, e instanceof Error ? e.message : String(e))
+      })
+    },
+    pollingReceiptsOnly ? 30_000 : 5000
+  )
   timer.unref()
   timers.set(run.id, timer)
 }
@@ -153,6 +160,7 @@ export async function createWorkflow(input: AiInfraCreate) {
     goal: input.goal,
     facts: input.facts,
     opusProvider: input.opusProvider ?? 'claude',
+    opusModel: prepared.opusModel,
     template: input.template ?? 'vllm',
     designRoute: input.designRoute,
     executionTarget,

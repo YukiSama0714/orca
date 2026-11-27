@@ -14,7 +14,7 @@ import uuid
 BUNDLE = Path(__file__).resolve().parent
 sys.path[:0] = [str(BUNDLE / "control"), str(BUNDLE / "tooling")]
 from pilot import Pilot, ROLES, encoded, load, require
-from native_driver import MODELS
+from native_driver import model_route
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import safe_file
 from development import git, commit, checkout
@@ -38,13 +38,12 @@ def stage_by_id(state, ident):
 
 def enqueue(state, role, parents=None, *, follow=None, repair=None):
     seq = len(state["stages"]) + 1
+    provider, model = model_route(state, ROLES[role][0])
     row = {
         "id": f"s{seq:03d}-{role}",
         "role": role,
-        "model": MODELS[ROLES[role][0]][1],
-        "provider": state.get("opusProvider", "claude")
-        if ROLES[role][0] == "opus"
-        else MODELS[ROLES[role][0]][0],
+        "model": model,
+        "provider": provider,
         "status": "ready",
         "parents": parents or {},
         "artifacts": [],
@@ -132,6 +131,7 @@ def create(root, req):
         "template": req.get("template", "vllm"),
         "designRoute": req.get("designRoute", "single"),
     }
+    model_route(req, "opus")
     origin = root / "origin"
     immutable(origin / "request.json", encoded(req))
     immutable(origin / "goal.md", req["goal"].encode())
@@ -144,6 +144,7 @@ def create(root, req):
             "run": req["runId"],
             "terminal": req["terminal"],
             "opusProvider": req["opusProvider"],
+            **({"opusModel": req["opusModel"]} if "opusModel" in req else {}),
         },
         origin / "goal.md",
         origin / "facts",
@@ -162,6 +163,8 @@ def create(root, req):
             "opusProvider",
         )
     }
+    if "opusModel" in req:
+        state["opusModel"] = req["opusModel"]
     state.update(
         status="running",
         phase="research",
@@ -758,7 +761,12 @@ def advance(root, state, recover):
             repair_delivery(state, row)
             continue
         if receipt.get("state") in ("pending", "await_native_settlement"):
+            if receipt.get("wait"):
+                row["wait"] = receipt["wait"]
+            else:
+                row.pop("wait", None)
             continue
+        row.pop("wait", None)
         canonical = load(package(root, row) / "receipt.json")
         row.update(
             status="sealed",
@@ -766,6 +774,7 @@ def advance(root, state, recover):
             sha256=receipt["sha256"],
             session=canonical["done"]["session"],
             provider=canonical["done"].get("provider", row["provider"]),
+            **({"resolvedModel": canonical["done"]["resolvedModel"]} if "resolvedModel" in canonical["done"] else {}),
         )
     if not any(s["status"] in ("ready", "running") for s in state["stages"]):
         finish_phase(root, state, [row for row in active if row["status"] == "sealed"])
@@ -795,11 +804,13 @@ def shown(state):
                 "id",
                 "role",
                 "model",
+                "resolvedModel",
                 "provider",
                 "status",
                 "session",
                 "dispatchId",
                 "artifacts",
+                "wait",
             )
             if k in row
         }

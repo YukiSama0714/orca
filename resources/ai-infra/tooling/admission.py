@@ -273,7 +273,7 @@ def freeze(store, spec, work, done):
             decision={k:handoff.get(k) for k in ("subject_sha256","verdict")}
             require(decision["verdict"] in ("approved","changes_requested") and decision["subject_sha256"] == spec["parents"]["plan"]["sha256"], "review verdict or subject mismatch")
         canonical_done={k:done[k] for k in fields}
-        for field in ("model","provider"):
+        for field in ("model","provider","resolvedModel"):
             if done.get(field):
                 canonical_done[field]=done[field]
         if done.get("remote_environment"):

@@ -18,6 +18,7 @@ import {
 } from '../../../../shared/agent-session/identity/orca-session-address'
 import { AiInfraDecisionForm } from './AiInfraDecisionForm'
 import { AiInfraDecisionHistory } from './AiInfraDecisionHistory'
+import { AiInfraStageWait } from './AiInfraStageWait'
 
 function sessionAddress(stage: AiInfraStage): string | undefined {
   if (stage.dispatchId) {
@@ -108,8 +109,10 @@ export function AiInfraRunDetail({
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>
-                  {stage.model}
-                  {stage.provider && <> · {stage.provider}</>}
+                  {t('aiInfra.dispatchedModel', 'Requested model')} ·{' '}
+                  {stage.provider === 'claude' && stage.model === 'opus'
+                    ? t('aiInfra.claude', 'Claude Code · opus')
+                    : [stage.provider, stage.model].filter(Boolean).join(' · ')}
                 </span>
                 {(stage.session || stage.dispatchId) && (
                   <Button
@@ -127,6 +130,7 @@ export function AiInfraRunDetail({
                   </Button>
                 )}
               </div>
+              {stage.wait && <AiInfraStageWait wait={stage.wait} />}
               {stage.artifacts.length > 0 && (
                 <div className="flex flex-wrap gap-1">
                   {stage.artifacts.map((name) => (

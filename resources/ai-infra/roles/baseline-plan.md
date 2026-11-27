@@ -2,7 +2,7 @@
 
 Orca_plus AI Infra · 基线阶段
 
-**模型**　Claude Opus 5.5
+**模型**　默认由 Claude Code 的 `opus` 承担，实际型号由该账户的别名配置决定。提供方以本轮派单为准。
 
 ## 输入
 

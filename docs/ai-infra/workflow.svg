@@ -16,7 +16,7 @@
 <path class="edge" d="M546 361 V391"/>
 <rect x="190" y="394" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
 <text x="214" y="428" class="node">设计基线实验</text>
-<text x="214" y="456" class="model">Claude Opus 5.5</text>
+<text x="214" y="456" class="model">Claude Code · opus（账户别名）</text>
 <text x="214" y="479" class="detail">单方案或同材料双方案 → 实验设计、脚本与自测</text>
 <path class="edge" d="M546 493 V523"/>
 <rect x="190" y="526" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
@@ -36,7 +36,7 @@
 <path class="edge" d="M546 889 V919"/>
 <rect x="190" y="922" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
 <text x="214" y="956" class="node">设计实现方案</text>
-<text x="214" y="984" class="model">Claude Opus 5.5</text>
+<text x="214" y="984" class="model">Claude Code · opus（账户别名）</text>
 <text x="214" y="1007" class="detail">冻结方案、验证方法和回滚条件；可再次启用双案</text>
 <path class="edge" d="M546 1021 V1051"/>
 <rect x="190" y="1054" width="712" height="98" fill="#f0edff" stroke="#9373d9" stroke-width="1.6"/>
