@@ -54,6 +54,7 @@
       "deliver": "Delivered",
       "design": "Implementation design",
       "design_review": "Implementation design review",
+      "facts": "Discuss shared facts",
       "gemini_draft": "Independent Gemini proposal",
       "implementation": "Implementation",
       "isolation": "Draft isolation",
