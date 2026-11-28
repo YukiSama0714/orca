@@ -1,57 +1,103 @@
-import { constants } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { open, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { workflowProfileDirectory } from './workflow-process'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
+import { z } from 'zod'
+import type { AiInfraPreflightStrictPair } from '../../shared/ai-infra/workflow'
+import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
+import {
+  createContainedPrivatePosixFile,
+  readContainedPrivateFile,
+  STRICT_PAIR_MAX_BYTES,
+  writeContainedPrivateFile
+} from './profile-file-store'
+import { runWorkflowProgram } from './workflow-process'
 
-/** Only the local operator can supply author runtimes. Decisions carry no SSH commands or credentials. */
-export async function freezeStrictPair(runDirectory: string, retryProbe: boolean) {
-  const source = join(workflowProfileDirectory(), 'strict-pair.json')
-  const file = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW).catch(
-    (error: unknown) => {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-        return null
-      }
-      throw error
+const strictPairFile = 'strict-pair.json'
+const validatorResult = lazyZodSchema(() =>
+  z.discriminatedUnion('status', [
+    z.object({ status: z.literal('ready') }),
+    z.object({
+      status: z.literal('invalid'),
+      reasonCode: z.enum(['invalid_json', 'invalid_schema'])
+    })
+  ])
+)
+
+export async function inspectStrictPairConfig(
+  timeoutMs: number
+): Promise<AiInfraPreflightStrictPair> {
+  if (process.platform === 'win32' || !process.getuid) {
+    return { status: 'unsupported', reasonCode: 'unsupported_platform' }
+  }
+  try {
+    const result = await readContainedPrivateFile(
+      ['ai-infra'],
+      strictPairFile,
+      STRICT_PAIR_MAX_BYTES
+    )
+    if (result.kind === 'missing') {
+      return { status: 'missing', reasonCode: 'missing_file' }
     }
-  )
-  if (!file) {
+    if (result.kind === 'invalid') {
+      return { status: 'invalid', reasonCode: result.reasonCode }
+    }
+    return validatorResult.parse(
+      await runWorkflowProgram(
+        'strict_input.py',
+        ['validate'],
+        { rawBase64: result.bytes.toString('base64') },
+        { timeoutMs }
+      )
+    )
+  } catch {
+    return { status: 'invalid', reasonCode: 'validation_failed' }
+  }
+}
+
+export async function freezeStrictPair(runDirectory: string, retryProbe: boolean) {
+  if (process.platform === 'win32' || !process.getuid) {
+    return
+  }
+  const source = await readContainedPrivateFile(['ai-infra'], strictPairFile, STRICT_PAIR_MAX_BYTES)
+  if (source.kind === 'missing') {
     if (retryProbe) {
       throw new Error('Configure strict-pair.json in the Plus profile before retrying isolation.')
     }
     return
   }
+  const privateFileError =
+    'strict-pair.json must be a private file owned by the current account (mode 0600).'
+  if (source.kind === 'invalid') {
+    throw new Error(privateFileError)
+  }
+  const segments = ['ai-infra', basename(runDirectory)]
+  const options = { expectedProfile: await realpath(dirname(dirname(runDirectory))) }
   try {
-    const stat = await file.stat()
-    if (
-      !stat.isFile() ||
-      stat.size > 32_768 ||
-      (stat.mode & 0o077) !== 0 ||
-      stat.uid !== process.getuid?.()
-    ) {
-      throw new Error(
-        'strict-pair.json must be a private file owned by the current account (mode 0600).'
-      )
+    await createContainedPrivatePosixFile(segments, strictPairFile, source.bytes, options)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
+      throw error
     }
-    const bytes = await file.readFile()
-    const target = join(runDirectory, 'strict-pair.json')
-    try {
-      await writeFile(target, bytes, { mode: 0o600, flag: 'wx' })
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
-        throw error
-      }
-      if (!(await readFile(target)).equals(bytes)) {
-        if (!retryProbe) {
-          throw new Error('The isolated author configuration changed after it was selected.')
-        }
-        // Every admitted pair has its own immutable copy. Only the failed preflight is retried.
-        const next = `${target}.${randomUUID()}`
-        await writeFile(next, bytes, { mode: 0o600, flag: 'wx' })
-        await rename(next, target)
-      }
+    const existing = await readContainedPrivateFile(
+      segments,
+      strictPairFile,
+      STRICT_PAIR_MAX_BYTES,
+      options
+    )
+    if (existing.kind !== 'ready') {
+      throw new Error(privateFileError)
     }
-  } finally {
-    await file.close()
+    if (existing.bytes.equals(source.bytes)) {
+      return
+    }
+    if (!retryProbe) {
+      throw new Error('The isolated author configuration changed after it was selected.')
+    }
+    await writeContainedPrivateFile(
+      segments,
+      strictPairFile,
+      source.bytes,
+      STRICT_PAIR_MAX_BYTES,
+      options
+    )
   }
 }

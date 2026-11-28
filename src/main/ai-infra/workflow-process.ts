@@ -13,7 +13,8 @@ export function workflowResourcePath(...segments: string[]): string {
 export async function runWorkflowProgram(
   script: string,
   args: string[],
-  input: unknown
+  input: unknown,
+  options?: { timeoutMs?: number }
 ): Promise<unknown> {
   const userData = app.getPath('userData')
   const env: Record<string, string> = {}
@@ -36,11 +37,11 @@ export async function runWorkflowProgram(
     args: ['-I', '-B', workflowResourcePath(script), ...args],
     env,
     input: JSON.stringify(input),
-    timeoutMs: 210_000,
+    timeoutMs: options?.timeoutMs ?? 210_000,
     maxOutputBytes: 8 * 1024 * 1024,
     killOnOutputLimit: true
   })
-  if (res.code !== 0 || res.outputTruncated) {
+  if (res.code !== 0 || res.timedOut || res.outputTruncated) {
     throw new Error(
       (res.stderr || res.stdout || 'Workflow process stopped before returning a receipt.')
         .trim()

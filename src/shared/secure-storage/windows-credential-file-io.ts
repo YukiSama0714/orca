@@ -259,3 +259,23 @@ export async function readPrivateWindowsCredentialFile(
   }
   return Buffer.from(file.data)
 }
+
+export async function verifyWindowsDirectoryDacl(
+  path: string,
+  requireProtected: boolean
+): Promise<boolean> {
+  try {
+    const security = await loadWindowsSecurityAsync()
+    if ('error' in security) {
+      return false
+    }
+    const aces = await fileOperation(security, 'getDaclAces', toNamespacedPath(path))
+    return (
+      (requireProtected
+        ? findSecureDaclViolation(aces, security.userSid, true)
+        : findPrivateDaclViolation(aces, security.userSid)) === null
+    )
+  } catch {
+    return false
+  }
+}

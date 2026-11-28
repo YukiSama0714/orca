@@ -1,6 +1,13 @@
 import { app, ipcMain } from 'electron'
 import { z } from 'zod'
-import { aiInfraCreate, aiInfraDecision, aiInfraSsh } from '../../shared/ai-infra/workflow'
+import {
+  aiInfraCreate,
+  aiInfraDecision,
+  aiInfraPreflightRequest,
+  aiInfraSsh
+} from '../../shared/ai-infra/workflow'
+import { inspectLocalCoordinator } from '../ai-infra/workflow-coordinator'
+import { getWorkflowDefaults, getWorkflowRunDraft } from '../ai-infra/workflow-entry-store'
 import {
   createWorkflow,
   listWorkflows,
@@ -28,6 +35,13 @@ export function registerAiInfraHandlers() {
   }
   handle('list', (id) => listWorkflows(z.string().min(1).max(8192).parse(id)))
   handle('get', (id) => getWorkflow(z.uuid().parse(id)))
+  handle('getDefaults', (id) => getWorkflowDefaults(z.string().min(1).max(8192).parse(id)))
+  handle('getRunDraft', (id) => getWorkflowRunDraft(z.uuid().parse(id)))
+  handle(
+    'preflight',
+    async (input) =>
+      (await inspectLocalCoordinator(aiInfraPreflightRequest.parse(input), 'preflight')).preflight
+  )
   handle('advance', (id) => advanceWorkflow(z.uuid().parse(id)))
   handle('create', (input) => createWorkflow(aiInfraCreate.parse(input)))
   handle('probe', (target) => probeExperimentTarget(aiInfraSsh.parse(target)))

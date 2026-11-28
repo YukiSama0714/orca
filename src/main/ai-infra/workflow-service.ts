@@ -1,7 +1,7 @@
 import { freezeStrictPair } from './strict-pair-config'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import {
   activeWorkflowStages,
@@ -14,8 +14,14 @@ import {
 } from '../../shared/ai-infra/workflow'
 import { errorMessage } from '../../shared/errors/error-message'
 import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
+import { CREATION_REQUEST_MAX_BYTES } from './profile-file-store'
 import { bindWorkflowRun, prepareLocalCoordinator } from './workflow-coordinator'
-import { freezeExperimentTarget } from './workflow-ssh'
+import {
+  publishWorkflowDraft,
+  publishWorkspaceDefaults,
+  reserveWorkspaceDefaultsOrder
+} from './workflow-entry-store'
+import { freezeExperimentTarget, projectNormalizedSsh } from './workflow-ssh'
 import { runWorkflowProgram, workflowProfileDirectory } from './workflow-process'
 
 const pending = new Map<string, Promise<AiInfraRun>>()
@@ -53,8 +59,12 @@ async function runIds() {
 async function saveView(run: AiInfraRun) {
   const view = join(runDirectory(run.id), 'view.json')
   const tmp = `${view}.${randomUUID()}`
-  await writeFile(tmp, JSON.stringify(run), { mode: 0o600, flag: 'wx' })
-  await rename(tmp, view)
+  try {
+    await writeFile(tmp, JSON.stringify(run), { mode: 0o600, flag: 'wx' })
+    await rename(tmp, view)
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {})
+  }
 }
 
 async function cachedView(id: string) {
@@ -164,7 +174,10 @@ export async function createWorkflow(input: AiInfraCreate) {
   const id = randomUUID()
   const parent = workflowProfileDirectory()
   await mkdir(parent, { recursive: true, mode: 0o700 })
+  const canonicalProfileDir = dirname(await realpath(parent))
   const native = await bindWorkflowRun(prepared, input.goal)
+  const template = input.template ?? 'vllm'
+  const skipFacts = input.skipFacts === true ? true : undefined
   const spec = {
     id,
     workspace: prepared.workspace,
@@ -173,18 +186,35 @@ export async function createWorkflow(input: AiInfraCreate) {
     facts: input.facts,
     opusProvider,
     opusModel: prepared.opusModel,
-    template: input.template ?? 'vllm',
+    template,
     designRoute: input.designRoute,
     executionTarget,
+    skipFacts,
     ...native
   }
-  await mkdir(runDirectory(id), { mode: 0o700 })
+  const bytes = Buffer.from(JSON.stringify(spec))
+  if (bytes.length > CREATION_REQUEST_MAX_BYTES) {
+    throw new Error('The AI Infra run creation request exceeds its size limit.')
+  }
+  const directory = join(parent, id)
+  await mkdir(directory, { mode: 0o700 })
   // The bound Run survives a failed Python initialization and can be retried without another coordinator.
-  await writeFile(join(runDirectory(id), 'creation.json'), JSON.stringify(spec), {
-    mode: 0o600,
-    flag: 'wx'
+  await writeFile(join(directory, 'creation.json'), bytes, { mode: 0o600, flag: 'wx' })
+  const order = reserveWorkspaceDefaultsOrder(canonicalProfileDir, input.workspaceId)
+  await saveView(initializingView(id, input, executionTarget?.destination ?? 'local')).catch(() => {
+    console.warn('[AI Infra] Could not publish the initial run view.')
   })
-  await saveView(initializingView(id, input, input.ssh?.host || 'local'))
+  const draft = {
+    opusProvider,
+    template,
+    designRoute: input.designRoute,
+    skipFacts,
+    ...(executionTarget ? { ssh: projectNormalizedSsh(executionTarget, input.ssh?.savedId) } : {})
+  }
+  await Promise.all([
+    publishWorkflowDraft(canonicalProfileDir, id, draft),
+    publishWorkspaceDefaults(canonicalProfileDir, input.workspaceId, order, draft)
+  ])
   return advanceWorkflow(id)
 }
 

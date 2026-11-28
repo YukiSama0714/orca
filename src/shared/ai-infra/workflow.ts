@@ -13,6 +13,8 @@ export const aiInfraSsh = lazyZodSchema(() =>
 )
 
 const routes = ['single', 'dual', 'strict'] as const
+const templates = ['vllm', 'fcfs'] as const
+const opusProviders = ['claude', 'antigravity'] as const
 
 export const aiInfraCreate = lazyZodSchema(() =>
   z.strictObject({
@@ -21,10 +23,89 @@ export const aiInfraCreate = lazyZodSchema(() =>
     facts: z.string().max(120000).optional(),
     designRoute: z.enum(routes),
     ssh: aiInfraSsh.optional(),
-    opusProvider: z.enum(['claude', 'antigravity']).optional(),
-    template: z.enum(['vllm', 'fcfs']).optional()
+    opusProvider: z.enum(opusProviders).optional(),
+    template: z.enum(templates).optional(),
+    skipFacts: z.boolean().optional()
   })
 )
+
+export const aiInfraRunDefaults = lazyZodSchema(() =>
+  z.strictObject({
+    template: z.enum(templates),
+    designRoute: z.enum(routes),
+    opusProvider: z.enum(opusProviders),
+    skipFacts: z.boolean().optional(),
+    ssh: aiInfraSsh.optional()
+  })
+)
+export type AiInfraRunDefaults = z.infer<typeof aiInfraRunDefaults>
+
+export const aiInfraRunDraft = lazyZodSchema(() =>
+  aiInfraRunDefaults.extend({
+    goal: z.string().trim().min(1).max(24000),
+    facts: z.string().max(120000).optional()
+  })
+)
+export type AiInfraRunDraft = z.infer<typeof aiInfraRunDraft>
+
+export const aiInfraPreflightRequest = lazyZodSchema(() =>
+  z.strictObject({
+    workspaceId: z.string().min(1).max(8192),
+    opusProvider: z.enum(opusProviders).optional(),
+    designRoute: z.enum(routes).optional(),
+    relist: z.boolean().optional(),
+    scope: z.enum(['all', 'strict']).optional()
+  })
+)
+export type AiInfraPreflightRequest = z.infer<typeof aiInfraPreflightRequest>
+
+export const aiInfraPreflightCheck = lazyZodSchema(() =>
+  z.object({
+    agent: z.enum(['antigravity', 'claude', 'codex']),
+    model: z.string(),
+    roleIds: z.array(z.enum(['gemini', 'opus', 'sol', 'astra'])),
+    status: z.enum([
+      'ready',
+      'missing_model',
+      'listing_pending',
+      'listing_unavailable',
+      'chat_surface_disabled',
+      'chat_surface_unsupported'
+    ]),
+    launchReason: z.string().optional()
+  })
+)
+export type AiInfraPreflightCheck = z.infer<typeof aiInfraPreflightCheck>
+
+export const aiInfraPreflightStrictPair = lazyZodSchema(() =>
+  z.object({
+    status: z.enum(['ready', 'missing', 'invalid', 'unsupported']),
+    reasonCode: z
+      .enum([
+        'missing_file',
+        'not_private_file',
+        'too_large',
+        'invalid_json',
+        'invalid_schema',
+        'unsupported_platform',
+        'validation_failed'
+      ])
+      .optional()
+  })
+)
+export type AiInfraPreflightStrictPair = z.infer<typeof aiInfraPreflightStrictPair>
+
+export const aiInfraPreflight = lazyZodSchema(() =>
+  z.object({
+    ready: z.boolean(),
+    runtimeErrorCode: z
+      .enum(['runtime_unavailable', 'workspace_not_local', 'catalog_unavailable'])
+      .optional(),
+    checks: z.array(aiInfraPreflightCheck),
+    strictPair: aiInfraPreflightStrictPair.optional()
+  })
+)
+export type AiInfraPreflight = z.infer<typeof aiInfraPreflight>
 
 export const aiInfraDecision = lazyZodSchema(() =>
   z.strictObject({
@@ -147,6 +228,9 @@ export type AiInfraIsolatedChatPage = z.infer<typeof aiInfraIsolatedChatPage>
 export type AiInfraApi = {
   list(workspaceId: string): Promise<AiInfraRun[]>
   get(id: string): Promise<AiInfraRun>
+  getDefaults(workspaceId: string): Promise<AiInfraRunDefaults | null>
+  getRunDraft(id: string): Promise<AiInfraRunDraft>
+  preflight(input: AiInfraPreflightRequest): Promise<AiInfraPreflight>
   create(input: AiInfraCreate): Promise<AiInfraRun>
   advance(id: string): Promise<AiInfraRun>
   decide(id: string, input: AiInfraDecision): Promise<AiInfraRun>

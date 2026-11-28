@@ -4,6 +4,9 @@ import type { AiInfraApi } from '../../../shared/ai-infra/workflow'
 export const aiInfraApi: AiInfraApi = {
   list: (workspaceId) => ipcRenderer.invoke('aiInfra:list', workspaceId),
   get: (id) => ipcRenderer.invoke('aiInfra:get', id),
+  getDefaults: (workspaceId) => ipcRenderer.invoke('aiInfra:getDefaults', workspaceId),
+  getRunDraft: (id) => ipcRenderer.invoke('aiInfra:getRunDraft', id),
+  preflight: (input) => ipcRenderer.invoke('aiInfra:preflight', input),
   create: (input) => ipcRenderer.invoke('aiInfra:create', input),
   advance: (id) => ipcRenderer.invoke('aiInfra:advance', id),
   decide: (id, decision) => ipcRenderer.invoke('aiInfra:decide', id, decision),
