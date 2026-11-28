@@ -65,16 +65,20 @@ def execute(directory):
         for name, expected in package_hashes(contract).items():
             if sha(checked_file(directory, name).read_bytes()) != expected:
                 raise ValueError("input differs from frozen experiment: " + name)
-        if "candidate" in contract:
-            candidate = contract["candidate"]
-            checkout = directory / "candidate"
+        candidate = contract.get("candidate")
+        smoke_base = contract.get("source_base")
+        if candidate or smoke_base:
+            base = candidate["base"] if candidate else smoke_base
+            checkout = directory / ("candidate" if candidate else "base")
             subprocess.run(["git","clone","--local","--no-checkout","--",str(root),str(checkout)],check=True)
-            subprocess.run(["git","-C",str(checkout),"checkout","--detach",candidate["base"]],check=True)
+            subprocess.run(["git","-C",str(checkout),"checkout","--detach",base],check=True)
+            env.update(ORCA_SOURCE_ROOT=str(checkout), PYTHONPATH=str(checkout))
+        if candidate:
             subprocess.run(["git","-C",str(checkout),"apply","--index","--binary","--",str(directory/"candidate.patch")],check=True)
             tree = subprocess.check_output(["git","-C",str(checkout),"write-tree"],text=True).strip()
             if tree != candidate["tree"]:
                 raise ValueError("remote source tree is different from the reviewed candidate")
-            env.update(ORCA_SOURCE_ROOT=str(checkout), PYTHONPATH=str(checkout), ORCA_CANDIDATE_SHA=candidate["commit"])
+            env["ORCA_CANDIDATE_SHA"] = candidate["commit"]
         with (directory / "bench.log").open("wb") as log:
             proc = subprocess.run(argv, cwd=directory, env=env, stdout=log,
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -84,6 +88,11 @@ def execute(directory):
                 detail = stream.read().decode(errors="replace").strip()
             raise RuntimeError("bench.py exited with code %d; see %s\n%s" %
                                (proc.returncode, directory / "bench.log", detail))
+        if smoke_base:
+            git = ["git", "-C", str(checkout)]
+            if (subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != smoke_base
+                    or subprocess.check_output([*git, "diff", "--no-ext-diff", "--name-only", "HEAD", "--"])):
+                raise ValueError("smoke changed the frozen base checkout")
         raw = checked_file(directory, "results.json").read_bytes()
         result = json.loads(raw)
         if (result.get("identity") != contract["identity"] or result.get("mode") != contract["mode"]

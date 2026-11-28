@@ -18,12 +18,14 @@ export function AiInfraRunDetail({
   run,
   busy,
   onDecide,
-  onAdvance
+  onAdvance,
+  onDistillLessons
 }: {
   run: AiInfraRun
   busy: boolean
   onDecide: (decision: AiInfraDecision) => void
   onAdvance: () => void
+  onDistillLessons: () => void
 }) {
   const t = useTranslate()
   const [preview, setPreview] = useState<{ name: string; body?: string; error?: string } | null>(
@@ -65,6 +67,11 @@ export function AiInfraRunDetail({
         <p className="break-all font-mono text-xs text-muted-foreground">
           {run.id} · {run.location}
         </p>
+        {run.canDistillLessons && (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
+            {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
+          </Button>
+        )}
       </header>
       <AiInfraRunProgress run={run} />
       {run.error && (

@@ -91,7 +91,9 @@ function schedule(run: AiInfraRun) {
     return
   }
   const active = run.stages.filter(
-    (stage) => stage.status === 'ready' || stage.status === 'running'
+    (stage) =>
+      (stage.status === 'ready' || stage.status === 'running') &&
+      (run.phase !== 'meta_review' || stage.role === 'meta_review')
   )
   const pollingReceiptsOnly = active.length > 0 && active.every((stage) => stage.wait)
   const timer = setTimeout(
@@ -198,11 +200,7 @@ export function advanceWorkflow(id: string): Promise<AiInfraRun> {
     const request: unknown = initial
       ? JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8'))
       : {}
-    const run = aiInfraRun.parse(await engine(id, initial ? 'create' : 'collect', request))
-    await saveView(run)
-    reportFailures.delete(id)
-    schedule(run)
-    return run
+    return updateWorkflowView(id, initial ? 'create' : 'collect', request)
   })().catch((error: unknown) => {
     reportFailures.set(id, error instanceof Error ? error.message : String(error))
     throw error
@@ -228,6 +226,14 @@ export function decideWorkflow(id: string, input: AiInfraDecision) {
   )
 }
 
+export function distillWorkflowLessons(id: string) {
+  const before = pending.get(id)
+  return trackMutation(
+    id,
+    (before ?? Promise.resolve()).then(() => updateWorkflowView(id, 'meta-review'))
+  )
+}
+
 async function applyDecision(id: string, input: AiInfraDecision) {
   if (
     input.designRoute === 'strict' ||
@@ -249,7 +255,11 @@ async function applyDecision(id: string, input: AiInfraDecision) {
       )
     }
   }
-  const run = aiInfraRun.parse(await engine(id, 'decide', input))
+  return updateWorkflowView(id, 'decide', input)
+}
+
+async function updateWorkflowView(id: string, action: string, input?: unknown) {
+  const run = aiInfraRun.parse(await engine(id, action, input))
   await saveView(run)
   reportFailures.delete(id)
   schedule(run)

@@ -38,6 +38,12 @@ def contract(spec):
          "missing or invalid coordinator evidence_required")
     need(len(set(ids)) == len(ids), "duplicate coordinator evidence IDs")
     need(set(required_ids(spec["kind"])) <= set(ids), "required role evidence omitted from assignment")
+    if spec.get("design_smoke"):
+        if spec["kind"] == "design":
+            need("author-smoke" in ids, "design smoke evidence omitted from assignment")
+        elif spec["kind"] == "design_review":
+            need("reviewer-smoke" in ids and "smoke-log.json" in spec["files"],
+                 "design review smoke evidence omitted from assignment")
     need(MANIFEST in spec["files"], "assignment must include evidence.json")
     return set(ids)
 
@@ -196,7 +202,7 @@ def verify(root, items, files, spec, handoff, done):
             need(items["raw-results"]["sha256"]==files["results.json"], "raw-results differs from the assigned results.json")
         check_run_checksums(root,items,files)
         check_measurement(root,items,spec,done)
-    if spec['kind']=='review':
+    if spec['kind'] in ('review','design_review') and 'reviewer-smoke' in items:
         if "smoke-log.json" in spec["files"]:
             need(items["reviewer-smoke"]["sha256"]==files["smoke-log.json"], "reviewer-smoke differs from the assigned smoke-log.json")
         check_smoke(root,items['reviewer-smoke'],handoff['verdict'])

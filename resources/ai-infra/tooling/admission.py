@@ -13,6 +13,16 @@ import evidence
 import dispatch_lineage
 import review_verdict
 
+SMOKE_AUTHORS = {"plan": "bench.py", "design": "verify.py"}
+SMOKE_REVIEWERS = {"review": "plan", "design_review": "design"}
+MEASUREMENT_KINDS = ("baseline", "replication", "candidate_verification")
+
+
+def remote_kind(kind, design_smoke):
+    return kind in ("plan", "review", *MEASUREMENT_KINDS) or (
+        design_smoke and kind in ("design", "design_review")
+    )
+
 
 class Rejected(ValueError):
     pass
@@ -21,6 +31,12 @@ class Rejected(ValueError):
 def require(condition, message):
     if not condition:
         raise Rejected(message)
+
+
+def validate_proposed_amendment(handoff):
+    proposal = handoff.get("proposed_amendment")
+    require(proposal is None or (isinstance(proposal, str) and proposal.strip() and len(proposal) <= 4000),
+            "proposed_amendment must be nonblank and at most 4000 characters")
 
 
 def encode(obj):
@@ -150,6 +166,20 @@ def checked_parents(store, spec):
     return {name:inspect(ref) for name,ref in spec["parents"].items()}
 
 
+def check_plan_revision(refs, parents):
+    prior, review = parents.get("previous_plan"), parents.get("previous_review")
+    ref = refs.get("previous_plan")
+    require(prior and prior["kind"] == "plan" and review and review["kind"] == "review"
+            and review["parents"]["plan"] == ref
+            and review["decision"]["subject_sha256"] == ref["sha256"],
+            "revision must bind the previous plan and its review")
+    verdict = review["decision"]["verdict"]
+    require(verdict == "changes_requested" or (verdict == "approved" and all(
+        (parent := parents.get(kind)) and parent["kind"] == kind and parent["parents"].get("plan") == ref
+        for kind in ("baseline", "replication")
+    )), "approved plan revision requires baseline and replication of that plan")
+
+
 def preflight(store, spec, session=None, *, require_reserved=False):
     identity(spec["stage"])
     evidence.contract(spec)
@@ -163,6 +193,18 @@ def preflight(store, spec, session=None, *, require_reserved=False):
         kinds.update(plan="plan", approval="review")
     if spec["kind"] == "replication":
         kinds["baseline"] = "baseline"
+    if spec["kind"] == "research":
+        for alias in ("codebase", "external"):
+            if alias in parents:
+                kinds[alias] = "research_" + alias
+    if spec["kind"] == "meta_review":
+        from development import META_REVIEW_PARENTS
+        require(set(parents) <= set(META_REVIEW_PARENTS), "unapproved meta-review dependency")
+        kinds.update({alias: alias for alias in parents})
+    if spec["kind"] in ("plan", "design"):
+        for alias, kind in (("arbiter", "design_arbiter"), ("baseline_analysis", "baseline_analysis")):
+            if alias in parents:
+                kinds[alias] = kind
     for name,kind in kinds.items():
         require(name in parents and parents[name]["kind"] == kind, "missing or wrong dependency: "+name)
     if spec.get("workflow_version") == "1.9":
@@ -172,12 +214,8 @@ def preflight(store, spec, session=None, *, require_reserved=False):
             route = "revision_predecessor" if "technical_repair" in spec else "continue_from"
             require(spec.get(route) == predecessor, "revision must keep its original follow-up chain")
         if spec["kind"] == "plan" and (previous or "previous_plan" in parents):
-            prior = parents.get("previous_plan")
-            require(prior and prior["kind"] == "plan" and previous and previous["kind"] == "review"
-                    and previous["parents"]["plan"] == spec["parents"]["previous_plan"]
-                    and previous["decision"]["verdict"] == "changes_requested",
-                    "revision must bind the returned plan and its review")
-            require(not session or session == prior["done"]["session"], "revision lost original author")
+            check_plan_revision(spec["parents"], parents)
+            require(not session or session == parents["previous_plan"]["done"]["session"], "revision lost original author")
         if spec["kind"] == "review":
             require(parents["plan"]["parents"].get("previous_review") == spec["parents"].get("previous_review"),
                     "rereview must bind the previous review of this plan revision")
@@ -238,15 +276,16 @@ def freeze(store, spec, work, done):
             (new/"files"/evidence.MANIFEST).write_bytes(indexed)
             files[evidence.MANIFEST]=digest(indexed)
         remote = None
-        if spec.get("execution_target_sha256") and spec["kind"] in ("plan", "review", "baseline", "replication", "candidate_verification"):
+        kind = spec["kind"]
+        if spec.get("execution_target_sha256") and remote_kind(kind, spec.get("design_smoke")):
             # The copied handoff determines whether a review requires positive smoke proof.
             hand = safe_file(work, "handoff.json").read_bytes()
             (new/"files"/"handoff.json").write_bytes(hand)
             files["handoff.json"] = digest(hand)
-            if spec["kind"] != "review" or json.loads(hand).get("verdict") != "changes_requested":
+            if kind not in SMOKE_REVIEWERS or json.loads(hand).get("verdict") != "changes_requested":
                 remote = read(safe_file(store/"remote-verifications", spec["stage"]+".json"))
                 require(remote["assignment_sha256"] == digest(encode(spec)), "remote confirmation belongs to another assignment")
-                smoke = spec["kind"] in ("plan", "review")
+                smoke = kind in SMOKE_AUTHORS or kind in SMOKE_REVIEWERS
                 raw_name, proof_name = (("remote-smoke.json","remote-smoke-execution.json") if smoke
                                         else ("results.json","remote-execution.json"))
                 names = sorted(set(names) | {raw_name, proof_name})
@@ -270,6 +309,7 @@ def freeze(store, spec, work, done):
             require(done.get("follow_up_of") == prev["dispatch"] and done["task"] != prev["task"] and done["dispatch"] != prev["dispatch"], "follow-up does not reference the original dispatch")
         decision=None
         if spec["kind"]=="review":
+            validate_proposed_amendment(handoff)
             decision={k:handoff.get(k) for k in ("subject_sha256","verdict")}
             require(decision["verdict"] in ("approved","changes_requested") and decision["subject_sha256"] == spec["parents"]["plan"]["sha256"], "review verdict or subject mismatch")
         canonical_done={k:done[k] for k in fields}
@@ -288,8 +328,10 @@ def freeze(store, spec, work, done):
             require(remote["receipt_sha256"] == files[proof_name] and proof["raw_sha256"] == files[raw_name]
                     and proof["target_sha256"] == spec["execution_target_sha256"],
                     "remote result or execution receipt differs from independently collected bytes")
-            require(proof["bench_sha256"] == (files.get("bench.py") if spec["kind"] == "plan"
+            require(proof["bench_sha256"] == (files.get(SMOKE_AUTHORS[kind]) if kind in SMOKE_AUTHORS
                     else spec["execution_bench_sha256"]), "remote execution used a different script")
+            if spec.get("design_smoke"):
+                require(proof.get("source_base") == spec["source_base"], "remote smoke used a different base commit")
             record["remote_execution"] = proof
         if spec.get("workflow_version") == "1.9":
             record["workflow_sha256"] = spec["workflow_sha256"]
@@ -303,7 +345,10 @@ def freeze(store, spec, work, done):
                 if spec["kind"] == "review":
                     record["blocker_states"] = review_verdict.blocker_states(handoff, states)
                 elif previous:
-                    review_verdict.author_responses(handoff, states)
+                    if review_verdict.open_ids(states):
+                        review_verdict.author_responses(handoff, states)
+                    else:
+                        require(handoff.get("responses", []) == [], "no open blockers to respond to")
         if required_evidence is not None:
             evidence.verify(new/"files",entries,files,spec,handoff,done)
             record["workflow_version"]=spec["workflow_version"]

@@ -1,7 +1,9 @@
 from pathlib import Path
 from contextlib import closing
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,10 +12,24 @@ from unittest.mock import patch
 BUNDLE = Path(__file__).resolve().parents[2] / "resources/ai-infra"
 sys.path.insert(0, str(BUNDLE))
 import engine
+import admission
+import development
+import plan_head
 import remote_experiment
+import strict_pair
 from native_driver import NativeDriver, model_route, save
 from pilot import Pilot
-from materials import digest
+from materials import digest, tree_files
+
+VERIFY_SMOKE = (
+    "import json, os, sys\nfrom pathlib import Path\n"
+    "args=dict(zip(sys.argv[1::2],sys.argv[2::2]))\n"
+    "assert (Path(os.environ['ORCA_SOURCE_ROOT'])/'item.py').read_text()=='base'\n"
+    "assert args['--mode']=='smoke'\n"
+    "with Path(args['--out']).open('x') as out:\n"
+    "    json.dump(dict(mode='smoke', status='complete', "
+    "identity={key:args['--'+key] for key in ('run','task','dispatch')}), out)\n"
+)
 
 
 class Recorder:
@@ -36,7 +52,8 @@ class Recorder:
     def status(self, stage):
         return self.completed.get(stage, {"state": "pending"})
 
-    def finish(self, p, row, decline=(), *, draft=None, questions=None):
+    def finish(self, p, row, decline=(), *, draft=None, questions=None,
+               verification="passed", triage_action="revise", fields=None, attachment=None):
         stage = row["id"]
         event = self.dispatched[stage]
         task = event["taskId"]
@@ -50,21 +67,35 @@ class Recorder:
         hand.update(task=task, dispatch=dispatch)
 
         def write(name, data):
+            (out / name).parent.mkdir(parents=True, exist_ok=True)
             (out / name).write_bytes(
                 data if isinstance(data, bytes) else (json.dumps(data) + "\n").encode()
             )
 
+        def receipt(key):
+            ref = assignment["parents"].get(key)
+            return engine.load(p.store / "stages" / ref["stage"] / "receipt.json") if ref else {}
+
         files = {}
+        if attachment is not None:
+            write("proof/observation.txt", attachment)
+            files["observation"] = "proof/observation.txt"
         if kind == "facts" and questions is not None:
             hand["questions"] = questions
+        if kind == "research_codebase":
+            hand.update(verified_paths=["item.py"], bottlenecks=["Cancellation blocks the queue."])
+        if kind == "research_external":
+            hand["candidate_directions"] = ["Compare scheduler queue policies."]
+        if kind == "meta_review":
+            hand.update(lessons=["Confirm the arrival rate before measuring."], summary="Freeze the load shape.")
         if kind in ("design", "plan"):
             script = "import sys\n"
             write("bench.py" if kind == "plan" else "verify.py", script.encode())
-            if kind == "plan":
-                for ident in ("author-smoke", "command-check"):
+            if "author-smoke" in assignment["evidence_required"]:
+                for ident in assignment["evidence_required"]:
                     write(
                         ident + ".json",
-                        {"command": "-B bench.py --mode smoke", "rc": 0},
+                        {"command": ("bench.py" if kind == "plan" else "verify.py") + " --mode smoke", "rc": 0},
                     )
                     files[ident] = ident + ".json"
         if kind in ("review", "design_review", "code_review"):
@@ -88,29 +119,31 @@ class Recorder:
                         "recheck": "add test",
                     }
                 ]
-            if assignment["parents"].get("previous_" + kind):
+            previous = receipt("previous_" + kind).get("blocker_states", {})
+            if previous.get("issue1") == "open" or (rejected and "issue1" in previous):
                 hand["resolutions"] = [
-                    {"id": "issue1", "status": "closed", "reason": "observed evidence"}
+                    {"id": "issue1",
+                     "status": {"open": "still_open", "closed": "reopened"}[previous["issue1"]]
+                     if rejected else "closed", "reason": "observed evidence"}
                 ]
-            if kind == "review":
+            if "reviewer-smoke" in assignment["evidence_required"]:
                 write(
                     "smoke-log.json",
-                    {"status": "passed", "command": "bench.py --mode smoke", "rc": 0},
+                    {"status": "not_run", "reason": "Smoke is blocked by a missing assertion."}
+                    if rejected else {"status": "passed", "command": "python script.py --mode smoke", "rc": 0},
                 )
                 files["reviewer-smoke"] = "smoke-log.json"
-        if kind in ("plan", "design", "implementation") and any(
-            k.startswith("previous_") and "review" in k for k in assignment["parents"]
-        ):
+        review_key = {"plan": "previous_review", "design": "previous_design_review",
+                      "implementation": "previous_code_review"}.get(kind)
+        if review_key and receipt(review_key).get("blocker_states", {}).get("issue1") == "open":
             hand["responses"] = [{"id": "issue1", "response": "added test"}]
-        if kind in ("baseline", "replication"):
+        identity = {"run": assignment["run"], "task": task, "dispatch": dispatch}
+        remote = assignment.get("execution_target_sha256")
+        if kind in ("baseline", "replication") or (remote and kind == "candidate_verification"):
             write(
                 "results.json",
                 {
-                    "identity": {
-                        "run": assignment["run"],
-                        "task": task,
-                        "dispatch": dispatch,
-                    },
+                    "identity": identity,
                     "mode": "full",
                     "status": "complete",
                 },
@@ -121,7 +154,8 @@ class Recorder:
                     digest((out / "results.json").read_bytes()) + "  results.json\n"
                 ).encode(),
             )
-            files.update({"raw-results": "results.json", "run-checksums": "SHA256SUMS"})
+            if kind != "candidate_verification":
+                files.update({"raw-results": "results.json", "run-checksums": "SHA256SUMS"})
         if kind == "implementation":
             repo = p.work / "candidate"
             base = engine.load(job / "inputs/checkout.json")["base"]
@@ -166,11 +200,11 @@ class Recorder:
                 "candidate_sha"
             ]
             if kind == "candidate_verification":
-                hand["verdict"] = "passed"
+                hand["verdict"] = verification
                 hand["criterion_results"] = [
                     {
                         "id": i,
-                        "status": "met",
+                        "status": "met" if verification == "passed" else "missed",
                         "observation": "fixture record",
                         "evidence_id": "verification-log",
                     }
@@ -178,6 +212,33 @@ class Recorder:
                 ]
                 write("verification.json", {"command": "python fixture.py", "rc": 0})
                 files["verification-log"] = "verification.json"
+        if kind == "deadlock_triage":
+            hand.update(deadlock_kind=receipt("subject")["kind"], root_cause="design_flaw",
+                        recommended_action=triage_action, summary="The cancellation case remains open.")
+        if kind == "design_arbiter":
+            hand.update(target_phase=assignment["blind_proposals"]["target_phase"], preferred="hybrid",
+                        adopted_from_a=["Load shape"], adopted_from_b=["Failure check"],
+                        key_divergences=["Request sizes"], rationale="Each proposal covers a distinct failure mode.")
+        if kind == "baseline_analysis":
+            hand.update(reproducibility="noisy", recommendation="replan_baseline",
+                        summary="The longest cohort needs a fixed arrival rate.")
+        hand.update(fields or {})
+        if remote and admission.remote_kind(kind, assignment.get("design_smoke")) and hand.get("verdict") != "changes_requested":
+            smoke = kind in admission.SMOKE_AUTHORS or kind in admission.SMOKE_REVIEWERS
+            raw_name = "remote-smoke.json" if smoke else "results.json"
+            proof_name = "remote-smoke-execution.json" if smoke else "remote-execution.json"
+            if smoke:
+                write(raw_name, {"identity": identity, "mode": "smoke", "status": "complete"})
+            target = engine.load(job / "inputs/execution-target.json")
+            proof = dict(identity=identity, target_sha256=remote, host="fixture", machine="fixture",
+                         python=target["python"], python_version="fixture",
+                         source_root=target["source_root"], facts_sha256="fixture",
+                         bench_sha256=digest((out / admission.SMOKE_AUTHORS[kind]).read_bytes()) if kind in admission.SMOKE_AUTHORS
+                         else assignment["execution_bench_sha256"],
+                         raw_sha256=digest((out / raw_name).read_bytes()))
+            if assignment.get("design_smoke"):
+                proof["source_base"] = assignment["source_base"]
+            write(proof_name, remote_experiment.receipt_bytes(proof))
         write("handoff.json", hand)
         write(
             "evidence.json",
@@ -189,10 +250,10 @@ class Recorder:
                 ],
             },
         )
-        report = "Stage " + kind + "\n" + "\n".join(
+        report = (draft or ("Proposal" if kind in ("gemini_draft", "opus_draft") else "Stage " + kind)) + "\n" + "\n".join(
             f'[{k}]({v} "evidence:{k}")' for k, v in files.items()
         )
-        (out / "report.md").write_text(report if draft is None else draft)
+        (out / "report.md").write_text(report if files or draft is None else draft)
         self.completed[stage] = {
             "run": assignment["run"],
             "stage": stage,
@@ -206,6 +267,8 @@ class Recorder:
             if event["follow"]
             else None,
         }
+        if (p.control / "strict-routing" / (stage + ".json")).is_file():
+            self.completed[stage].update(remote_environment=kind, remote_run="remote-fixture", model=row["model"])
 
 
 class FullWorkflow(unittest.TestCase):
@@ -319,9 +382,9 @@ class FullWorkflow(unittest.TestCase):
                 engine.operate(root, "decide", confirm)
                 run = engine.operate(root, "advance", {})
             self.assertEqual(
-                [row["role"] for row in run["stages"]], ["facts", "facts", "research"]
+                [row["role"] for row in run["stages"]], ["facts", "facts", "research_codebase", "research_external"]
             )
-            recipient = pilot.work / "jobs" / run["stages"][-1]["id"] / "inputs"
+            recipient = pilot.work / "jobs" / run["stages"][-2]["id"] / "inputs"
             self.assertEqual((recipient / "facts/BRIEF.md").read_bytes(), draft.encode())
             shared = b"\n".join(
                 path.read_bytes() for path in recipient.rglob("*") if path.is_file()
@@ -359,6 +422,7 @@ class FullWorkflow(unittest.TestCase):
                 )
                 for _ in ("research", "metrics"):
                     state = engine.operate(root, "advance", {})
+                    self.assertEqual(state["stages"][-1]["role"], _)
                     native.finish(pilot, state["stages"][-1])
                     state = engine.operate(root, "advance", {})
                 engine.operate(
@@ -582,10 +646,873 @@ class FullWorkflow(unittest.TestCase):
                         root, "artifact", {"stageId": r["id"], "name": "report.md"}
                     )["text"],
                 )
-                self.assertEqual(len(s["stages"]), 24)
+                self.assertEqual(len(s["stages"]), 29)
+
+
+class CandidateWorkflow(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        self.root, self.workspace = folder / "run", folder / "project"
+        self.workspace.mkdir()
+        engine.git(self.workspace, "init", "-q")
+        (self.workspace / "item.py").write_text("base")
+        engine.git(self.workspace, "add", "item.py")
+        engine.git(self.workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                   "commit", "-qm", "Base")
+        self.native = Recorder()
+        transport = patch.object(Pilot, "transport", return_value=self.native)
+        transport.start()
+        self.addCleanup(transport.stop)
+
+    def initialize(self, **extra):
+        self.run = engine.operate(self.root, "create", {
+            "id": "infra-check", "workspaceId": "folder-x", "workspace": str(self.workspace),
+            "goal": "Exercise candidate checks", "runId": "run_fixture", "terminal": "terminal_fixture",
+            **extra,
+        })
+        self.pilot = Pilot(self.root)
+
+    def advance(self):
+        self.run = engine.operate(self.root, "advance", {})
+        self.assertNotEqual(self.run["status"], "blocked", self.run.get("error"))
+
+    def decide(self, choice, **extra):
+        gate = self.run["gate"]
+        self.run = engine.operate(self.root, "decide", {
+            "gate": gate["id"], "token": gate["token"], "decision": choice, **extra,
+        })
+
+    def stage(self, role):
+        return next(row for row in reversed(self.run["stages"]) if row["role"] == role)
+
+    def start(self, role):
+        for _ in range(4):
+            row = self.stage(role)
+            if row["status"] == "running":
+                return row
+            self.assertEqual(row["status"], "ready")
+            self.advance()
+        self.fail(f"{role} was not dispatched")
+
+    def seal(self, role, rejected=False, **extra):
+        row = self.start(role)
+        self.native.finish(self.pilot, row, (role,) if rejected else (), **extra)
+        self.advance()
+        return row
+
+    def assignment(self, row):
+        return engine.load(self.pilot.spec_file(row["id"]))
+
+    def job(self, row):
+        return self.pilot.work / "jobs" / row["id"]
+
+    def state(self):
+        with closing(sqlite3.connect(self.root / "workflow.sqlite")) as db:
+            return json.loads(db.execute("select body from workflow").fetchone()[0])
+
+    def assert_parent(self, row, alias, parent):
+        self.assertEqual(self.assignment(row)["parents"][alias]["stage"], parent["id"])
+
+    def distill(self, status, phase):
+        self.assertEqual((self.run["status"], self.run["phase"]), (status, phase))
+        self.assertTrue(self.run["canDistillLessons"])
+        self.run = engine.operate(self.root, "meta-review", {})
+        self.assertFalse(self.run["canDistillLessons"])
+        with self.assertRaisesRegex(ValueError, "not eligible"):
+            engine.operate(self.root, "meta-review", {})
+        worker = self.start("meta_review")
+        self.assertEqual((worker["provider"], worker["model"]), ("antigravity", "gemini-4-neon"))
+        self.seal("meta_review")
+        self.assertEqual((self.run["status"], self.run["phase"]), (status, phase))
+        self.assertFalse(self.run["canDistillLessons"])
+        return worker
+
+    def approve_topic(self, research=None, *, codebase_report=None):
+        self.seal("facts")
+        self.decide("confirm")
+        if self.run["stages"][-1]["role"] == "research_external":
+            self.seal("research_codebase", draft=codebase_report)
+            self.seal("research_external")
+        self.seal("research", draft=research)
+        self.seal("metrics")
+        self.decide("approve", criteria="Preserve cancellation semantics")
+
+    def measure(self, **analysis_fields):
+        self.seal("baseline")
+        self.seal("replication")
+        if "baseline-analysis" in self.pilot.lock()["roles"]:
+            self.seal("baseline_analysis", fields=analysis_fields)
+
+    def develop(self):
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        self.decide("supplement", note="Compare the measured cohorts")
+        self.assertEqual(self.stage("supplement")["model"], "gpt-6.2-astra")
+        self.seal("supplement")
+        self.decide("develop")
+
+    def test_research_synthesis_binds_two_independently_sealed_scouts(self):
+        (self.root / "origin/facts").mkdir(parents=True)
+        frozen_brief = "CPU only"
+        (self.root / "origin/facts/BRIEF.md").write_text(frozen_brief)
+        self.initialize(facts=frozen_brief)
+        self.assertEqual(self.run["phase"], "research")
+        self.assertEqual([row["role"] for row in self.run["stages"]],
+                         ["research_codebase", "research_external"])
+        codebase, external = self.start("research_codebase"), self.start("research_external")
+        for row, model in ((codebase, "gpt-6.2-sol"), (external, "gemini-4-neon")):
+            self.assertEqual(row["model"], model)
+            self.assertEqual(tree_files(self.job(row) / "inputs")["facts/BRIEF.md"], frozen_brief.encode())
+            self.assertEqual(self.assignment(row)["parents"], {})
+        self.assertNotEqual(codebase["session"], external["session"])
+        hint = "Source project, for authorized source inspection: " + str(self.workspace) + "."
+        self.assertIn(hint, (self.pilot.control / "specs" / (codebase["id"] + ".txt")).read_text())
+        self.assertNotIn(hint, (self.pilot.control / "specs" / (external["id"] + ".txt")).read_text())
+        for row, fields, error in (
+            (codebase, {"verified_paths": ["src/../item.py"]}, "verified_paths"),
+            (codebase, {"verified_paths": ["/item.py"]}, "verified_paths"),
+            (codebase, {"verified_paths": ["item.py"] * 101}, "verified_paths"),
+            (codebase, {"bottlenecks": [" "]}, "bottlenecks"),
+            (external, {"candidate_directions": []}, "candidate_directions"),
+        ):
+            self.native.finish(self.pilot, row, fields=fields)
+            with self.assertRaisesRegex(ValueError, error):
+                development.validate(self.assignment(row), self.job(row) / "out",
+                                     self.native.status(row["id"]), self.pilot.store)
+            self.native.completed.pop(row["id"])
+        self.seal("research_external", draft="External evidence")
+        self.assertEqual(self.stage("research_codebase")["status"], "running")
+        self.assertFalse(any(row["role"] == "research" for row in self.run["stages"]))
+        self.seal("research_codebase", draft="Grounded evidence")
+        synthesis = self.start("research")
+        self.assert_parent(synthesis, "codebase", codebase)
+        self.assert_parent(synthesis, "external", external)
+        spec = self.assignment(synthesis)
+        with self.assertRaisesRegex(ValueError, "wrong dependency: codebase"):
+            admission.preflight(self.pilot.store, {**spec, "parents": {
+                **spec["parents"], "codebase": spec["parents"]["external"],
+            }})
+        inputs = tree_files(self.job(synthesis) / "inputs")
+        self.assertEqual(inputs["codebase/report.md"], b"Grounded evidence")
+        self.assertEqual(inputs["external/report.md"], b"External evidence")
+
+    def test_watchdog_observes_the_same_dispatch_until_it_progresses(self):
+        self.initialize()
+        row = self.start("facts")
+        stage_id = row["id"]
+        dispatched = next(item for item in self.state()["stages"] if item["id"] == stage_id)["dispatchedAt"]
+        self.assertTrue(dispatched.endswith("+00:00"))
+        with patch.dict(os.environ, {"ORCA_AI_INFRA_RECEIPT_STALL_SECONDS": "60",
+                                     "ORCA_AI_INFRA_STAGE_STALL_SECONDS": "90"}), \
+                patch.object(engine, "now", return_value="2026-11-27T01:40:00+00:00"):
+            old = 1795741200000  # 2026-11-27 01:00 UTC
+            pending = {"state": "pending", "lastActivityAt": old}
+            for wait, expected in (
+                ({"kind": "waiting_worker_receipt", "endedAt": old},
+                 {"kind": "waiting_worker_receipt", "endedAt": old, "stalled": True}),
+                ({"kind": "provider_usage_limit", "endedAt": old, "retryAt": old + 3600000},
+                 {"kind": "provider_usage_limit", "endedAt": old, "retryAt": old + 3600000}),
+                (None, {"kind": "stalled", "endedAt": old, "stalled": True}),
+            ):
+                self.native.completed[stage_id] = {**pending, **({"wait": wait} if wait else {})}
+                self.advance()
+                actual = self.stage("facts")
+                self.assertEqual(actual.get("wait"), expected)
+                self.assertEqual((actual["status"], actual["dispatchId"]), ("running", row["dispatchId"]))
+            self.native.completed[stage_id] = {
+                **pending, "wait": {"kind": "waiting_worker_receipt", "endedAt": old}
+            }
+            with patch.dict(os.environ, {"ORCA_AI_INFRA_RECEIPT_STALL_SECONDS": "7200"}):
+                self.advance()
+                self.assertEqual(self.stage("facts")["wait"]["kind"], "stalled")
+            self.native.completed[stage_id] = {**pending, "lastActivityAt": old + 2400000}
+            self.advance()
+            self.assertNotIn("wait", self.stage("facts"))
+        self.seal("facts")
+        self.assertEqual(self.run["gate"]["id"], "facts")
+
+    def test_research_scouts_cannot_share_a_session(self):
+        self.initialize()
+        self.seal("facts")
+        self.decide("confirm")
+        codebase, external = self.start("research_codebase"), self.start("research_external")
+        self.native.dispatched[external["id"]]["session"] = codebase["session"]
+        self.native.finish(self.pilot, codebase)
+        self.native.finish(self.pilot, external)
+        run = engine.operate(self.root, "advance", {})
+        self.assertEqual(run["status"], "blocked")
+        self.assertEqual(run["error"], "research scouts share a session")
+        self.assertFalse(any(row["role"] == "research" for row in run["stages"]))
+
+    def test_g2_amendment_records_both_versions_and_reopens_the_gate(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        review = self.start("review")
+        self.native.finish(self.pilot, review, fields={"proposed_amendment": []})
+        self.advance()
+        self.assertEqual(self.stage("review")["status"], "ready")
+        self.assertIn("proposed_amendment", engine.load(
+            self.pilot.control / "rejected" / review["id"] / "decision.json"
+        )["reason"])
+        self.seal("review")
+        self.seal("baseline")
+        self.seal("replication")
+        analysis = self.start("baseline_analysis")
+        for invalid in (" ", "x" * 4001):
+            self.native.finish(self.pilot, analysis, fields={"proposed_amendment": invalid})
+            with self.assertRaisesRegex(ValueError, "proposed_amendment"):
+                development.validate(self.assignment(analysis), self.job(analysis) / "out",
+                                     self.native.status(analysis["id"]), self.pilot.store)
+        self.seal("baseline_analysis", fields={"proposed_amendment": "Test a fixed arrival rate."})
+        gate = self.run["gate"]
+        self.assertEqual(gate["currentCriteria"], "Preserve cancellation semantics")
+        self.assertEqual(gate["proposedAmendment"], "Test a fixed arrival rate.")
+        with self.assertRaisesRegex(ValueError, "reason"):
+            self.decide("amend_criteria", criteria="Preserve ordering")
+        with self.assertRaisesRegex(ValueError, "full updated criteria"):
+            self.decide("amend_criteria", note="The load shape was missing", criteria=" ")
+        criteria = "  Preserve ordering  \n\n Fix the arrival rate "
+        self.decide("amend_criteria", note="The load shape was missing", criteria=criteria)
+        amended = self.run["gate"]
+        self.assertEqual(amended["id"], "G2")
+        self.assertNotEqual(amended["token"], gate["token"])
+        self.assertEqual(amended["currentCriteria"], "Preserve ordering\nFix the arrival rate")
+        self.assertNotIn("proposedAmendment", amended)
+        self.assertIn("develop", amended["choices"])
+        self.assertIn("replan_baseline", amended["choices"])
+        decision = engine.load(self.root / "decisions" / (gate["token"] + ".json"))
+        self.assertEqual(decision["previousCriteria"], [
+            {"id": "G1-01", "statement": "Preserve cancellation semantics"}
+        ])
+        self.assertEqual(decision["criteria"], criteria)
+
+    def test_facts_only_recall_after_distilling_a_stopped_run(self):
+        self.initialize()
+        self.seal("facts", draft="Unconfirmed old draft")
+        self.decide("stop")
+        worker = self.distill("stopped", "stop")
+        first_inputs = tree_files(self.job(worker) / "inputs")
+        self.assertNotIn("facts/BRIEF.md", first_inputs)
+        self.assertIn(b'"decision": "stop"', first_inputs["decisions.json"])
+        ledger = self.root.parent / "workspace-lessons" / (digest(b"folder-x")[:16] + ".json")
+        self.assertEqual(engine.load(ledger), [{
+            "runId": "run_fixture",
+            "lessons": ["Confirm the arrival rate before measuring."],
+            "summary": "Freeze the load shape.",
+        }])
+        if os.name != "nt":
+            self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
+        self.root = self.root.parent / "next"
+        self.native.dispatched.clear()
+        self.native.completed.clear()
+        self.initialize(id="next-run", runId="run_next", designRoute="dual")
+        facts = self.start("facts")
+        inputs = tree_files(self.job(facts) / "inputs")
+        lesson = b"Confirm the arrival rate before measuring."
+        self.assertIn(lesson, inputs["prior-lessons.md"])
+        self.approve_topic()
+        for role in ("research_codebase", "research_external", "research",
+                     "gemini_draft", "opus_draft"):
+            row = self.stage(role)
+            if row["status"] == "ready":
+                row = self.start(role)
+            projected = tree_files(self.job(row) / "inputs")
+            self.assertNotIn("prior-lessons.md", projected)
+            self.assertFalse(any(lesson in material for material in projected.values()))
+
+    def test_meta_review_settles_when_a_stopped_run_has_an_unfinished_scout(self):
+        self.initialize()
+        self.seal("facts")
+        self.decide("confirm")
+        external = self.start("research_external")
+        for _ in range(2):
+            self.seal("research_codebase", fields={"verified_paths": ["/wrong.py"]})
+        self.assertEqual(self.run["gate"]["choices"], ["revise", "stop"])
+        self.decide("stop")
+        self.distill("stopped", "stop")
+        self.assertEqual(self.stage("research_external")["dispatchId"], external["dispatchId"])
+        self.assertEqual(self.stage("research_external")["status"], "running")
+
+    def test_stopping_failed_meta_review_preserves_completed_delivery(self):
+        self.initialize()
+        self.approve_topic()
+        self.develop()
+        for role in ("design", "design_review", "implementation", "code_review",
+                     "candidate_verification", "assessment"):
+            self.seal(role)
+        self.decide("deliver")
+        self.run = engine.operate(self.root, "meta-review", {})
+        for _ in range(2):
+            self.seal("meta_review", fields={"lessons": []})
+        self.assertEqual(self.run["gate"]["id"], "review_budget")
+        self.decide("stop")
+        self.assertEqual((self.run["status"], self.run["phase"]), ("completed", "deliver"))
+        state = self.state()
+        self.assertNotIn("terminalState", state)
+        self.assertNotIn("technicalReturn", state)
+
+    def test_remote_verification_waits_for_approval_of_the_same_candidate(self):
+        self.initialize(executionTarget={"destination": "fixture", "port": None, "python": "python3",
+                                        "workdir": "/fixture", "source_root": "/source"})
+
+        def fetch_result(projection, target, identity, mode):
+            spec = engine.load(projection / "assignment.json")
+            out = self.pilot.work / "jobs" / spec["stage"] / "out"
+            raw_name, proof_name = (("remote-smoke.json", "remote-smoke-execution.json") if mode == "smoke"
+                                    else ("results.json", "remote-execution.json"))
+            proof = engine.load(out / proof_name)
+            self.assertEqual(proof["identity"], identity)
+            return (out / raw_name).read_bytes(), proof
+
+        with patch.object(remote_experiment, "fetch_result", side_effect=fetch_result):
+            self.approve_topic()
+            self.develop()
+            self.seal("design")
+            self.seal("design_review")
+            rejected = self.seal("implementation")
+            self.assertEqual(self.run["phase"], "candidate_checks")
+            self.assertEqual(self.run["stages"][-1]["role"], "code_review")
+            self.seal("code_review", rejected=True)
+            revision = self.start("implementation")
+            self.assert_parent(revision, "previous_candidate", rejected)
+            self.assertNotIn("previous_verification", self.assignment(revision)["parents"])
+            self.assertFalse(any(row["role"] == "candidate_verification" for row in self.run["stages"]))
+            self.seal("implementation")
+            approved_review = self.seal("code_review")
+            self.assertEqual(self.run["phase"], "candidate_checks")
+            verified = self.seal("candidate_verification")
+            self.assert_parent(approved_review, "candidate", revision)
+            self.assert_parent(verified, "candidate", revision)
+            self.assertEqual(sum("candidate_verification" in key for key in self.native.dispatched), 1)
+            self.seal("assessment")
+            self.assertEqual(self.run["gate"]["id"], "G3")
+            self.decide("archive")
+            meta_review = self.distill("archived", "archive")
+            self.assert_parent(meta_review, "assessment", self.stage("assessment"))
+            self.assert_parent(meta_review, "baseline_analysis", self.stage("baseline_analysis"))
+
+    def test_g3_feedback_and_redesign_restart_from_the_base(self):
+        self.initialize()
+        self.approve_topic()
+        self.develop()
+        design = self.seal("design")
+        self.seal("design_review")
+        author = self.seal("implementation")
+        self.assertEqual([row["role"] for row in self.run["stages"][-2:]],
+                         ["code_review", "candidate_verification"])
+        review = self.start("code_review")
+        self.start("candidate_verification")
+        self.assertEqual(review["model"], "gpt-6.2-astra")
+        self.assertEqual(author["model"], "gpt-6.2-sol")
+        self.seal("code_review")
+        verified = self.seal("candidate_verification", verification="failed")
+        assessment = self.seal("assessment")
+        self.assertEqual(assessment["model"], "gpt-6.2-astra")
+        self.assertEqual(self.run["gate"]["choices"], ["revise", "revise_design", "amend_criteria", "archive"])
+        with self.assertRaisesRegex(ValueError, "specify the requested changes"):
+            self.decide("revise_design", note="   ")
+        self.decide("revise", note="Address the failing cancellation check")
+        repo = self.pilot.work / "candidate"
+        head = engine.git(repo, "rev-parse", "HEAD")
+        (repo / "item.py").write_text("unsubmitted edit")
+        (repo / "notes.txt").write_text("developer notes")
+        revision = self.start("implementation")
+        self.assertEqual(engine.git(repo, "rev-parse", "HEAD"), head)
+        self.assertEqual((repo / "item.py").read_text(), "unsubmitted edit")
+        self.assertEqual((repo / "notes.txt").read_text(), "developer notes")
+        self.assert_parent(revision, "assessment", assessment)
+        self.assert_parent(revision, "previous_verification", verified)
+        self.seal("implementation")
+        self.seal("code_review", rejected=True)
+        self.assertEqual(self.run["phase"], "candidate_checks")
+        verified = self.seal("candidate_verification", verification="failed")
+        self.assertEqual(self.run["phase"], "implementation")
+        revision = self.start("implementation")
+        self.assert_parent(revision, "previous_verification", verified)
+        self.assertNotIn("assessment", self.assignment(revision)["parents"])
+        self.seal("implementation")
+        review = self.seal("code_review", fields={"proposed_amendment": "Cover each cancellation cohort."})
+        verified = self.seal("candidate_verification")
+        assessment = self.seal("assessment")
+        self.assertEqual(self.run["gate"]["choices"], ["deliver", "revise", "revise_design", "amend_criteria", "archive"])
+        self.assertEqual(self.run["gate"]["proposedAmendment"], "Cover each cancellation cohort.")
+        self.decide("amend_criteria", note="Cover a gap in the cancellation design",
+                    criteria="Preserve cancellation semantics\nCover each cancellation cohort")
+        revised_design = self.start("design")
+        self.assertEqual(self.assignment(revised_design)["criteria_ids"], ["G1-01", "G1-02"])
+        for alias, parent in {"previous_design": design, "previous_candidate": revision,
+                              "previous_code_review": review, "previous_verification": verified,
+                              "assessment": assessment}.items():
+            self.assert_parent(revised_design, alias, parent)
+        self.assertEqual(revised_design["session"], design["session"])
+        self.seal("design")
+        self.seal("design_review", rejected=True)
+        self.assertEqual(self.run["phase"], "design")
+        self.seal("design")
+        self.seal("design_review")
+        candidate = engine.git(repo, "rev-parse", "HEAD").decode().strip()
+        fresh = self.start("implementation")
+        self.assertNotEqual(fresh["session"], author["session"])
+        base = engine.git(self.workspace, "rev-parse", "HEAD")
+        self.assertEqual(engine.git(repo, "rev-parse", "HEAD"), base)
+        self.assertEqual(engine.git(repo, "status", "--porcelain"), b"")
+        self.assertEqual(engine.git(repo, "rev-parse", "refs/orca/candidates/" + candidate).strip().decode(), candidate)
+        clone = self.pilot.work / "old-candidate"
+        engine.checkout(clone, repo, candidate)
+        self.assertEqual((clone / "item.py").read_text(), revision["id"])
+        self.seal("implementation")
+        self.seal("code_review")
+        self.seal("candidate_verification")
+        self.seal("assessment")
+        self.decide("deliver")
+        self.assertEqual(self.run["status"], "completed")
+        self.distill("completed", "deliver")
+
+    def test_second_business_rejection_sends_triage_and_its_report_to_the_author(self):
+        self.initialize()
+        self.approve_topic()
+        for author_kind, review_kind in (("plan", "review"), ("design", "design_review"),
+                                         ("implementation", "code_review")):
+            with self.subTest(author=author_kind):
+                verifications = []
+                reviews = []
+                for attempt in range(2):
+                    author = self.seal(author_kind)
+                    reviews.append(self.seal(review_kind, rejected=True))
+                    if author_kind == "implementation":
+                        verifications.append(self.seal("candidate_verification"))
+                self.assertEqual(self.run["phase"], "deadlock_triage")
+                triage = self.start("deadlock_triage")
+                self.assertEqual((triage["provider"], triage["model"]), ("antigravity", "gemini-4-neon"))
+                self.assertNotIn(triage["session"], (author["session"], reviews[-1]["session"]))
+                self.assert_parent(triage, "subject", author)
+                self.assert_parent(triage, "review", reviews[-1])
+                self.assert_parent(triage, "previous_review", reviews[0])
+                redesign = author_kind == "implementation"
+                action = "revise_design" if redesign else "revise"
+                if redesign:
+                    self.assert_parent(triage, "verification", verifications[-1])
+                self.seal("deadlock_triage", triage_action=action,
+                          fields={"proposed_amendment": "Define the cancellation cohort."})
+                gate = self.run["gate"]
+                self.assertEqual(gate["id"], "review_budget")
+                self.assertEqual(gate["choices"], ["revise", "revise_design", "amend_criteria", "stop"]
+                                 if redesign else ["revise", "amend_criteria", "stop"])
+                self.assertEqual(gate["summary"], "The cancellation case remains open.")
+                self.assertEqual((gate["recommendation"], gate["triageStageId"]), (action, triage["id"]))
+                self.assertEqual(gate["proposedAmendment"], "Define the cancellation cohort.")
+                if redesign:
+                    with self.assertRaisesRegex(ValueError, "reason"):
+                        self.decide("amend_criteria", criteria="Test cancellations")
+                    self.decide("amend_criteria", note="Make cancellation coverage explicit",
+                                criteria="Test cancellations\nVerify latency")
+                else:
+                    self.decide(action)
+                revision = self.start(author_kind)
+                self.assert_parent(revision, "triage", triage)
+                if redesign:
+                    self.assert_parent(revision, "previous_candidate", author)
+                    self.assert_parent(revision, "previous_code_review", reviews[-1])
+                    self.assert_parent(revision, "previous_verification", verifications[-1])
+                    self.assertEqual(self.assignment(revision)["criteria_ids"], ["G1-01", "G1-02"])
+                    candidate = self.seal("implementation")
+                    review = self.seal("code_review", rejected=True)
+                    verified = self.seal("candidate_verification")
+                    next_triage = self.seal("deadlock_triage", triage_action=action)
+                    self.decide(action)
+                    next_design = self.start("design")
+                    for alias, parent in (("triage", next_triage), ("previous_candidate", candidate),
+                                          ("previous_code_review", review), ("previous_verification", verified)):
+                        self.assert_parent(next_design, alias, parent)
+                    self.seal("design")
+                    self.seal("design_review", rejected=True)
+                    self.assertNotIn("triage", self.assignment(self.start("design"))["parents"])
+                    self.seal("design")
+                    self.seal("design_review")
+                else:
+                    self.seal(author_kind)
+                    self.seal(review_kind)
+                if author_kind == "plan":
+                    self.measure()
+                    self.decide("develop")
+        self.assertEqual(self.run["phase"], "implementation")
+
+    def test_legacy_locked_roles_fall_back_to_review_budget(self):
+        with patch.dict(engine.ROLES):
+            del engine.ROLES["deadlock_triage"]
+            self.initialize()
+        self.approve_topic()
+        for _ in range(2):
+            self.seal("plan")
+            review = self.seal("review", rejected=True)
+        self.assertNotIn("deadlock-triage", self.pilot.lock()["roles"])
+        self.assertEqual(self.run["gate"]["id"], "review_budget")
+        self.assertNotIn("triageStageId", self.run["gate"])
+        self.assertFalse(any(row["role"] == "deadlock_triage" for row in self.run["stages"]))
+        with closing(sqlite3.connect(self.root / "workflow.sqlite")) as db, db:
+            state = json.loads(db.execute("select body from workflow").fetchone()[0])
+            state["returnTo"] = ["plan", review["id"]]
+            db.execute("update workflow set body=?", (json.dumps(state),))
+        self.decide("revise")
+        self.assert_parent(self.start("plan"), "previous_review", review)
+
+    def check_design_packet_and_arbiter(self, route):
+        (self.workspace / "binary.dat").write_bytes(b"abc\x00def")
+        (self.workspace / "oversize.py").write_bytes(b"x" * (64 * 1024 + 1))
+        (self.workspace / "other file.py").write_bytes(b"from commit")
+        engine.git(self.workspace, "add", ".")
+        engine.git(self.workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                   "commit", "-qm", "Source references")
+        sha = engine.git(self.workspace, "rev-parse", "HEAD").decode().strip()
+        self.initialize()
+        self.approve_topic(
+            research="Check item.py:12, `binary.dat`, oversize.py#L42 and `missing.py`.",
+            codebase_report="The local call site is in `other file.py#L10-L20`.",
+        )
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        (self.root / "strict-pair.json").write_text("{}")
+        with patch.object(strict_pair, "preflight", return_value={"attested": True}):
+            self.decide("develop", designRoute=route, commit=sha, repository=str(self.workspace))
+        (self.workspace / "item.py").write_text("uncommitted edit")
+        gemini = self.seal("gemini_draft", draft="Use a fixed request size.", attachment=b"A observation")
+        self.assertFalse(any(row["role"] == "design_arbiter" for row in self.run["stages"]))
+        opus = self.seal("opus_draft", draft="Use a realistic workload.", attachment=b"B observation")
+        first, second = [tree_files(self.job(row) / "inputs/neutral") for row in (gemini, opus)]
+        self.assertEqual(first, second)
+        self.assertEqual(first["source-tree.txt"], b"binary.dat\nitem.py\nother file.py\noversize.py\n")
+        self.assertEqual(json.loads(first["source-manifest.json"]), {
+            "commit": sha, "files": ["item.py", "other file.py"], "omitted": ["binary.dat", "oversize.py"],
+        })
+        for name in ("item.py", "other file.py"):
+            self.assertEqual(first["source/" + name], engine.git(self.workspace, "show", sha + ":" + name))
+        state = self.state()
+        a, b = [engine.stage_by_id(state, row["id"]) for row in (gemini, opus)]
+        self.assertEqual(a["packetSha"], b["packetSha"])
+        pair = engine.load(self.root / "pairs" / (a["pair"] + ".json"))
+        self.assertEqual(pair["packetSha"], a["packetSha"])
+        for draft in (gemini, opus):
+            inputs = self.job(draft) / "inputs"
+            self.assertFalse((inputs / "baseline_analysis").exists())
+            self.assertNotIn(str(self.workspace), (inputs / "decisions.json").read_text())
+        arbiter = self.start("design_arbiter")
+        self.assertEqual((arbiter["model"], arbiter["provider"]), ("gpt-6.2-astra", "codex"))
+        job = self.job(arbiter)
+        assignment = self.assignment(arbiter)
+        self.assertEqual(assignment["blind_proposals"]["target_phase"], "design")
+        self.assertEqual(assignment["blind_proposals"]["pair"], a["pair"])
+        mounted = tree_files(job / "inputs")
+        for name, body in [*mounted.items(), ("assignment.json", (job / "assignment.json").read_bytes()),
+                           ("prompt", self.pilot.spec_file(arbiter["id"]).with_suffix(".txt").read_bytes())]:
+            for marker in (b"gemini_draft", b"opus_draft", a["session"].encode(), b["session"].encode()):
+                self.assertNotIn(marker, name.encode() + body)
+        order = [gemini, opus] if int(digest(a["pair"].encode())[0], 16) % 2 == 0 else [opus, gemini]
+        for slot, row in zip(("proposal_a", "proposal_b"), order):
+            self.assertEqual(pair["blindSlots"][slot], row["id"])
+            for name in ("report.md", "proof/observation.txt"):
+                original = self.pilot.store / "stages" / row["id"] / "files" / name
+                self.assertEqual(mounted[f"{slot}/{name}"], original.read_bytes())
+            self.assertNotIn(f"{slot}/handoff.json", mounted)
+            self.assertNotIn(f"{slot}/evidence.json", mounted)
+            self.assertEqual(assignment["blind_proposals"][slot + "_sha256"], digest(mounted[f"{slot}/report.md"]))
+        for fields, error in (({"target_phase": "plan"}, "assigned target"),
+                              ({"preferred": "tie"}, "preferred"),
+                              ({"adopted_from_b": []}, "adopted_from_b"),
+                              ({"key_divergences": [" "]}, "key_divergences"),
+                              ({"rationale": "x" * 4001}, "rationale")):
+            self.native.finish(self.pilot, arbiter, fields=fields)
+            with self.assertRaisesRegex(ValueError, error):
+                development.validate(assignment, job / "out", self.native.status(arbiter["id"]), self.pilot.store)
+        self.seal("design_arbiter")
+        state = self.state()
+        wrong_arbiter = {**engine.stage_by_id(state, arbiter["id"]), "session": a["session"]}
+        with self.assertRaisesRegex(ValueError, "session distinct"):
+            engine.finish_phase(self.root, state, [wrong_arbiter])
+        design = self.start("design")
+        self.assert_parent(design, "arbiter", arbiter)
+        self.assert_parent(design, "gemini_draft", gemini)
+        self.assert_parent(design, "opus_draft", opus)
+        inputs = self.job(design) / "inputs"
+        self.assertEqual(engine.load(inputs / "arbiter-unblinding.json"), pair["blindSlots"])
+        self.assertTrue((inputs / "arbiter/report.md").is_file())
+
+    def test_dual_design_snapshot_and_anonymous_arbitration(self):
+        self.check_design_packet_and_arbiter("dual")
+
+    def test_strict_design_snapshot_and_anonymous_arbitration(self):
+        self.check_design_packet_and_arbiter("strict")
+
+    def test_replan_advances_approved_plan_and_reviews_the_returned_version(self):
+        self.initialize(designRoute="dual")
+        self.approve_topic()
+        self.seal("gemini_draft")
+        self.seal("opus_draft")
+        arbiter = self.seal("design_arbiter")
+        first = self.start("plan")
+        self.assert_parent(first, "arbiter", arbiter)
+        self.assertTrue((self.job(first) / "inputs/arbiter-unblinding.json").is_file())
+        self.seal("plan")
+        review = self.seal("review")
+        baseline = self.seal("baseline")
+        replication = self.seal("replication")
+        self.assertEqual(self.run["phase"], "baseline_analysis")
+        analysis = self.start("baseline_analysis")
+        self.assertEqual(analysis["model"], "gpt-6.2-astra")
+        job = self.job(analysis)
+        self.assertEqual((job / "inputs/baseline-comparison.md").read_bytes(),
+                         (self.root / "comparisons" / (replication["id"] + ".md")).read_bytes())
+        for fields, error in (({"reproducibility": "likely"}, "reproducibility"),
+                              ({"recommendation": "archive"}, "recommendation"),
+                              ({"summary": " "}, "summary")):
+            self.native.finish(self.pilot, analysis, fields=fields)
+            with self.assertRaisesRegex(ValueError, error):
+                development.validate(self.assignment(analysis), job / "out", self.native.status(analysis["id"]), self.pilot.store)
+        self.native.finish(self.pilot, analysis)
+        for measured in (baseline, replication):
+            with self.assertRaisesRegex(ValueError, "independent session"):
+                development.validate(self.assignment(analysis), job / "out",
+                                     {**self.native.status(analysis["id"]), "session": measured["session"]}, self.pilot.store)
+        self.seal("baseline_analysis")
+        advice = {k: self.run["gate"][k] for k in ("summary", "recommendation", "analysisStageId")}
+        self.assertEqual(advice, {"summary": "The longest cohort needs a fixed arrival rate.",
+                                  "recommendation": "replan_baseline", "analysisStageId": analysis["id"]})
+        self.assertEqual(self.run["gate"]["choices"], ["develop", "replan_baseline", "amend_criteria", "supplement", "stop"])
+        self.decide("supplement", note="Compare the longest cohort")
+        supplement = self.seal("supplement")
+        self.assertEqual({k: self.run["gate"][k] for k in advice}, advice)
+        with self.assertRaisesRegex(ValueError, "specify the requested changes"):
+            self.decide("replan_baseline", note="   ")
+        self.decide("replan_baseline", note="Fix the arrival rate")
+        revised = self.start("plan")
+        for alias, parent in (("previous_plan", first), ("previous_review", review),
+                              ("baseline", baseline), ("replication", replication),
+                              ("baseline_analysis", analysis), ("supplement", supplement)):
+            self.assert_parent(revised, alias, parent)
+        spec = self.assignment(revised)
+        self.assertEqual(spec["continue_from"], "previous_plan")
+        missing_replication = {**spec, "parents": {k: v for k, v in spec["parents"].items() if k != "replication"}}
+        with self.assertRaisesRegex(ValueError, "approved plan revision requires baseline and replication"):
+            admission.preflight(self.pilot.store, missing_replication)
+        self.assertEqual(revised["session"], first["session"])
+        self.seal("plan")
+        store = self.pilot.store
+        def head():
+            return [ref["stage"] for ref in plan_head.chain(store, plan_head.load_anchor(store))]
+        self.assertEqual(head(), [first["id"], revised["id"]])
+        rejected = self.seal("review", rejected=True)
+        self.assert_parent(rejected, "plan", revised)
+        self.assertEqual(rejected["session"], review["session"])
+        corrected = self.start("plan")
+        self.assert_parent(corrected, "previous_review", rejected)
+        self.assertTrue({"baseline", "replication", "baseline_analysis", "supplement"}.isdisjoint(self.assignment(corrected)["parents"]))
+        self.seal("plan")
+        approved = self.seal("review")
+        self.measure()
+        self.assertEqual(head(), [first["id"], revised["id"], corrected["id"]])
+        for row in (approved, self.stage("baseline"), self.stage("replication"), self.stage("baseline_analysis")):
+            self.assert_parent(row, "plan", corrected)
+        self.assertNotEqual(self.run["gate"]["analysisStageId"], analysis["id"])
+        self.decide("develop", designRoute="single")
+        self.assert_parent(self.start("design"), "baseline_analysis", self.stage("baseline_analysis"))
+
+    def test_legacy_locked_roles_keep_direct_synthesis_and_old_g2(self):
+        with patch.dict(engine.ROLES):
+            for kind in ("design_arbiter", "baseline_analysis", "research_codebase", "research_external", "meta_review"):
+                del engine.ROLES[kind]
+            self.initialize(designRoute="dual")
+        self.approve_topic()
+        gemini = self.seal("gemini_draft")
+        opus = self.seal("opus_draft")
+        plan = self.seal("plan")
+        self.assert_parent(plan, "gemini_draft", gemini)
+        self.assert_parent(plan, "opus_draft", opus)
+        self.assertNotIn("arbiter", self.assignment(plan)["parents"])
+        self.seal("review")
+        self.measure()
+        self.assertEqual(self.run["gate"]["choices"], ["develop", "supplement", "stop"])
+        self.decide("supplement", note="Check the longest cohort")
+        self.seal("supplement")
+        self.assertNotIn("summary", self.run["gate"])
+        self.decide("develop", designRoute="single")
+        self.assertEqual(self.assignment(self.seal("design"))["evidence_required"], [])
+        self.assertNotIn("smoke-log.json", self.assignment(self.seal("design_review"))["files"])
+        self.assertNotIn("research_codebase", [row["role"] for row in self.run["stages"]])
+
+    def test_local_design_smoke_requires_evidence_and_keeps_base_checkout_clean(self):
+        self.initialize()
+        self.approve_topic()
+        self.develop()
+        design = self.start("design")
+        job = self.job(design)
+        base = engine.load(job / "inputs/checkout.json")
+        checkout = Path(base["path"])
+        self.assertEqual(checkout, self.pilot.work / "checkouts" / design["id"])
+        self.assertEqual(engine.git(checkout, "rev-parse", "HEAD").decode().strip(), base["base"])
+        self.native.finish(self.pilot, design)
+        (job / "out/evidence.json").write_text('{"version":1,"items":[]}')
+        self.advance()
+        failure = self.pilot.control / "rejected" / design["id"] / "decision.json"
+        self.assertIn("missing required evidence IDs: author-smoke", engine.load(failure)["reason"])
+        repaired = self.start("design")
+        self.native.finish(self.pilot, repaired)
+        job = self.job(repaired)
+        (job / "out/verify.py").write_text(VERIFY_SMOKE)
+        base = engine.load(job / "inputs/checkout.json")
+
+        def smoke(row, script):
+            native = self.native.status(row["id"])
+            directory = self.job(row)
+            binding = engine.load(directory / "inputs/checkout.json")
+            subprocess.run([sys.executable, "-B", script, "--mode", "smoke", "--facts", "inputs/facts",
+                            "--out", "out/actual-smoke.json", *[x for k in ("run", "task", "dispatch")
+                                                               for x in ("--" + k, native[k])]],
+                           cwd=directory, env={**os.environ, "ORCA_SOURCE_ROOT": binding["path"]}, check=True)
+
+        smoke(repaired, "out/verify.py")
+        self.advance()
+        reviewer = self.start("design_review")
+        self.assertNotEqual(engine.load(self.job(reviewer) / "inputs/checkout.json")["path"], base["path"])
+        self.native.finish(self.pilot, reviewer)
+        smoke(reviewer, "inputs/design/verify.py")
+        review_checkout = Path(self.assignment(reviewer)["checkout"]["path"])
+        (review_checkout / "item.py").write_text("modified by smoke")
+        self.advance()
+        failure = self.pilot.control / "rejected" / reviewer["id"] / "decision.json"
+        self.assertIn("smoke changed tracked base source", engine.load(failure)["reason"])
+        self.seal("design_review")
+        self.assertEqual(self.run["phase"], "implementation")
+        self.assertEqual((self.workspace / "item.py").read_text(), "base")
+
+    def test_ssh_design_smoke_collects_frozen_script_and_allows_review_return(self):
+        target = {"destination": "fixture", "port": None, "python": sys.executable,
+                  "workdir": str(self.root / "remote"), "source_root": str(self.workspace)}
+        self.initialize(executionTarget=target)
+        fetch_result = remote_experiment.fetch_result
+        remote_checks = []
+
+        def fetch(projection, target, identity, mode):
+            spec = engine.load(projection / "assignment.json")
+            if spec["kind"] in ("design", "design_review"):
+                remote_checks.append(spec["kind"])
+                return fetch_result(projection, target, identity, mode)
+            out = self.pilot.work / "jobs" / spec["stage"] / "out"
+            raw, receipt = (("remote-smoke.json", "remote-smoke-execution.json") if mode == "smoke"
+                            else ("results.json", "remote-execution.json"))
+            return (out / raw).read_bytes(), engine.load(out / receipt)
+
+        def deliver(role):
+            row = self.start(role)
+            job = self.job(row)
+            self.native.finish(self.pilot, row)
+            spec = self.assignment(row)
+            self.assertFalse((job / "inputs/checkout.json").exists())
+            self.assertTrue((job / "remote_experiment.py").is_file())
+            if role == "design":
+                (job / "out/verify.py").write_text(VERIFY_SMOKE)
+            for name in ("remote-smoke.json", "remote-smoke-execution.json"):
+                (job / "out" / name).unlink()
+            native = self.native.status(row["id"])
+            identity = {key: native[key] for key in ("run", "task", "dispatch")}
+            if role == "design_review":
+                script = job / "inputs/design/verify.py"
+                script.write_text("# different script")
+                with self.assertRaisesRegex(ValueError, "script differs"):
+                    remote_experiment.deliver(job, "smoke", identity, "smoke", 0)
+                script.write_text(VERIFY_SMOKE)
+            result = remote_experiment.deliver(job, "smoke", identity, "smoke", 15)
+            self.assertEqual(result["source_base"], spec["source_base"])
+            self.assertEqual(result["bench_sha256"], digest(VERIFY_SMOKE.encode()))
+            self.assertEqual(result["plan_sha256"], spec["parents"].get("design", {}).get("sha256"))
+            self.advance()
+            receipt = engine.load(self.pilot.store / "stages" / row["id"] / "receipt.json")
+            self.assertEqual(receipt["remote_execution"], result)
+            return row
+
+        with patch.object(remote_experiment, "fetch_result", side_effect=fetch), patch.object(
+            remote_experiment, "ssh_argv", side_effect=lambda target, argv: argv,
+        ):
+            self.approve_topic()
+            self.develop()
+            (self.workspace / "item.py").write_text("uncommitted edit on the SSH source")
+            deliver("design")
+            reviewer = self.seal("design_review", rejected=True)
+            self.assertFalse((self.pilot.store / "remote-verifications" / (reviewer["id"] + ".json")).exists())
+            self.assertEqual(self.run["phase"], "design")
+            design = deliver("design")
+            approved = deliver("design_review")
+            self.assert_parent(approved, "design", design)
+        self.assertEqual(remote_checks, ["design", "design", "design_review"])
+        self.assertEqual((self.workspace / "item.py").read_text(), "uncommitted edit on the SSH source")
+        self.assertEqual(self.run["phase"], "implementation")
 
 
 class ProposalRoute(unittest.TestCase):
+    def test_pending_native_activity_uses_the_latest_bound_timestamp(self):
+        session = "00000000-1111-2222-aaaa-333333333333"
+        dispatch = {
+            "id": "d", "taskId": "t", "runId": "r", "processIncarnation": "structured:" + session,
+            "dispatchedAt": "2026-11-27T01:00:00Z", "updatedAt": "2026-11-27T09:20:00+08:00",
+        }
+        turn = {"task": "t", "dispatch": "d", "session": session, "endedAt": "2026-11-27T01:30:00Z",
+                "kind": "waiting_worker_receipt"}
+
+        def invoke(_command, *_args):
+            return {"dispatch": dispatch, "turnReceipt": turn}
+
+        with tempfile.TemporaryDirectory() as folder:
+            control = Path(folder)
+            save(control / "run-meta.json", {"run": "r", "terminal": "t", "workspaceId": "w"})
+            driver = NativeDriver(control, invoke)
+            save(driver.file("stage", "start"), {"taskId": "t", "dispatchId": "d"})
+            pending = driver.status("stage")
+            self.assertEqual(pending["lastActivityAt"], 1795743000000)
+            self.assertEqual(pending["wait"]["endedAt"], 1795743000000)
+            turn["session"] = "wrong"
+            pending = driver.status("stage")
+            self.assertEqual(pending["lastActivityAt"], 1795742400000)
+            self.assertNotIn("wait", pending)
+
+    def test_follow_preserves_the_legacy_review_model(self):
+        state = {"stages": [{"id": "legacy", "role": "code_review", "provider": "codex",
+                             "model": "gpt-6.2-sol", "status": "sealed"}]}
+        row = engine.enqueue(state, "code_review", follow="legacy")
+        self.assertEqual((row["provider"], row["model"]), ("codex", "gpt-6.2-sol"))
+        session = "00000000-1111-2222-aaaa-333333333333"
+
+        def invoke(command, *args):
+            if command == "send":
+                self.assertEqual(args[args.index("--to") + 1], "dispatch:d1")
+                return {"dispatchId": "d2", "taskId": "t2"}
+            if command == "worker-show":
+                return {"dispatch": {"id": "d2", "taskId": "t2", "runId": "r", "completedAt": "now",
+                                     "processIncarnation": "structured:" + session, "followUpOf": "d1"},
+                        "worker": {"startOptions": {"launch": {
+                            "effective": {"agent": "codex", "model": "gpt-6.2-sol"}}}}}
+            if command == "task-list":
+                return {"tasks": [{"id": "t2", "status": "completed"}]}
+            if command == "inbox":
+                return {"messages": [{"id": "m", "type": "worker_done", "payload": {
+                    "taskId": "t2", "dispatchId": "d2", "outcome": "succeeded"}}]}
+            self.fail(command)
+
+        with tempfile.TemporaryDirectory() as folder:
+            control = Path(folder)
+            save(control / "run-meta.json", {"run": "r", "terminal": "t", "workspaceId": "w"})
+            driver = NativeDriver(control, invoke)
+            save(driver.file("legacy", "done"), {"task": "t1", "dispatch": "d1",
+                 "native_status": "completed", "session": "orca_session_id:" + session,
+                 "provider": "codex", "model": "gpt-6.2-sol"})
+            prompt = control / "prompt.txt"
+            prompt.write_text("Review the candidate again.")
+            driver.dispatch(row["id"], "astra", prompt, [], follow="legacy")
+            completed = driver.status(row["id"])
+            self.assertEqual((completed["model"], completed["follow_up_of"]), ("gpt-6.2-sol", "d1"))
+
     def test_claude_alias_checks_the_selected_name_and_retains_the_reported_model(self):
         self.assertEqual(model_route({}, "opus"), ("claude", "claude-opus-5-5"))
         with self.assertRaises(ValueError):

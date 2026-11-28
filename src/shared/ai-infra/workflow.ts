@@ -52,13 +52,22 @@ export const aiInfraRun = lazyZodSchema(() =>
     updatedAt: z.string(),
     location: z.string(),
     error: z.string().optional(),
+    canDistillLessons: z.boolean().optional(),
     gate: z
       .object({
         id: z.string(),
         token: z.string(),
         choices: z.array(z.string()),
         draft: z.string().optional(),
-        questions: z.string().optional()
+        questions: z.string().optional(),
+        summary: z.string().optional(),
+        currentCriteria: z.string().optional(),
+        proposedAmendment: z.string().optional(),
+        recommendation: z
+          .enum(['revise', 'revise_design', 'develop', 'replan_baseline', 'supplement', 'stop'])
+          .optional(),
+        triageStageId: z.string().optional(),
+        analysisStageId: z.string().optional()
       })
       .optional(),
     decisions: z
@@ -88,9 +97,10 @@ export const aiInfraRun = lazyZodSchema(() =>
         chatVisibility: z.enum(['awaiting_pair', 'isolated']).optional(),
         wait: z
           .object({
-            kind: z.enum(['waiting_worker_receipt', 'provider_usage_limit']),
+            kind: z.enum(['waiting_worker_receipt', 'provider_usage_limit', 'stalled']),
             endedAt: z.number(),
-            retryAt: z.number().optional()
+            retryAt: z.number().optional(),
+            stalled: z.boolean().optional()
           })
           .optional(),
         artifacts: z.array(z.string())
@@ -125,6 +135,7 @@ export type AiInfraApi = {
   create(input: AiInfraCreate): Promise<AiInfraRun>
   advance(id: string): Promise<AiInfraRun>
   decide(id: string, input: AiInfraDecision): Promise<AiInfraRun>
+  distillLessons(id: string): Promise<AiInfraRun>
   readArtifact(id: string, stageId: string, name: string): Promise<string>
   readTaskContext(id: string, stageId: string): Promise<AiInfraTaskContext>
   readTaskMaterial(id: string, stageId: string, name: string): Promise<string>

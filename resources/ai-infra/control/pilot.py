@@ -17,7 +17,6 @@ import development
 from comparison import IDENTITY_FIELDS
 import evidence
 
-REMOTE_KINDS = ('plan', 'review', 'baseline', 'replication', 'candidate_verification')
 REMOTE_HELPERS = ('remote_experiment.py', 'remote_worker.py', 'ssh_target.py', 'materials.py')
 
 
@@ -30,10 +29,9 @@ ROLES = {
     'replication': ('sol', 'verification', {'plan': 'plan', 'approval': 'review', 'baseline': 'baseline'}, ['results.json']),
 }
 INSTRUCTIONS = {
-    'research': '定位机制与真实调用路径，说明可证伪的假设与边界，只做源码调研。',
-    'metrics': '区分调研建议与目标已批准的指标，逐项列出阈值、来源、单位、分母和取舍。',
+    'research': '如有 inputs/codebase 与 inputs/external，结合两份交付，剔除与已核实源码事实冲突的方向。定位机制与真实调用路径，说明可证伪的假设与边界，只做调研。',
     'plan': '制定实验并写 bench.py。若收到 inputs/reuse，则复用已核验脚本作为起点，记录修改、适用条件和本版脚本摘要，仍须在本次新目录独立做 smoke 并由 Astra 核准。给出可直接复制的 smoke、full 命令，显式传入 --facts、--mode、--out NEWFILE、--run、--task、--dispatch；在本题真正运行新目录 smoke 与旧输出拒写。分别记录自测与复制命令验证的实际命令、退出码及证据。不得预先测正式性能。',
-    'review': '在自己的新目录按计划执行 smoke。核对旧输出拒写、事实摘要与输入边界，把命令、退出码和检查项目存入 smoke-log.json。按 inputs/role.md 的审核契约填写裁决、被审方案摘要、问题与复审处置。无法运行时记录阻断及具体原因。',
+    'review': '在自己的新目录按计划执行 smoke。核对旧输出拒写、事实摘要与输入边界，把命令、退出码和检查项目存入 smoke-log.json。按 inputs/role.md 的审核契约填写裁决、被审方案摘要、问题与复审处置。无法运行时记录阻断及具体原因。若证据支持修改已批验收口径，可在 handoff.json 写 proposed_amendment（最多 4000 字符）。',
     'baseline': '从自己的新目录按已批计划运行 full 一次，传入本任务原生身份；输出 results.json 与实际命令、rc、工作量。禁止改测量脚本或择优重测。',
     'replication': '在新目录用同一批准方案独立运行 full 一次，保存本任务身份及 results.json；首轮结果只给引用。不要寻找其他会话或目录中的数据。',
 }
@@ -165,7 +163,7 @@ class Pilot:
 
     def initial_inputs(self, data, kind):
         role=ROLES[kind][1]
-        if data['meta'].get('factsConversation') and kind!='facts':
+        if data['meta'].get('factsConversation') and kind not in ('facts', 'meta_review'):
             require('BRIEF.md' in data['facts'], 'confirm the shared facts before dispatching research')
         facts=tree_files(self.work/'facts')
         require({k:digest(v) for k,v in facts.items()}==data['facts'], 'frozen facts changed')
@@ -175,7 +173,7 @@ class Pilot:
         require(digest(workflow)==data['workflow_sha256'],'frozen workflow rules changed')
         require(digest(role_bytes)==data['roles'][role] and digest(goal)==data['goal_sha256'],'frozen role or goal changed')
         inputs = {'workflow.md':workflow,'role.md':role_bytes,'goal.md':goal,**{'facts/'+k:v for k,v in facts.items()}}
-        if data.get('execution_target_sha256') and kind in REMOTE_KINDS:
+        if data.get('execution_target_sha256') and admission.remote_kind(kind, 'baseline-analysis' in data['roles']):
             target=admission.safe_file(self.store/'anchor','execution-target.json').read_bytes()
             require(digest(target)==data['execution_target_sha256'], 'frozen SSH target changed')
             inputs['execution-target.json'] = target
@@ -195,14 +193,27 @@ class Pilot:
                 mounted[alias+'/'+filename]=content
         return mounted
 
-    def start(self, stage, kind, parents, follow=None, fix='', repair=None, supplied=None):
+    def start(self, stage, kind, parents, follow=None, fix='', repair=None, supplied=None, *,
+              route=None, blind_proposals=None, source_base=None):
         stage_id(stage)
         data=self.lock()
         profile,role,requires,extra_files=ROLES[kind]
-        allowed=set(requires) | {'gemini_draft','opus_draft','previous_design','previous_design_review','previous_candidate','previous_code_review','previous_verification','assessment','supplement'}
+        allowed=set(requires) | {'gemini_draft','opus_draft','previous_design','previous_design_review','previous_candidate','previous_code_review','previous_verification','assessment'}
         if kind=='facts':allowed.add('previous_facts')
+        if kind=='research':allowed={'codebase','external'}
+        if kind=='meta_review':allowed=set(development.META_REVIEW_PARENTS)
         if kind=='plan':allowed.update(('previous_plan','previous_review'))
         if kind=='review':allowed.add('previous_review')
+        if kind in ('plan','design'):allowed.update(('arbiter','baseline_analysis'))
+        if kind=='plan' and (follow or repair):allowed.update(('baseline','replication','supplement'))
+        if kind in ('plan','design','implementation') and (follow or repair):allowed.add('triage')
+        if kind=='deadlock_triage':allowed={'subject','previous_subject','review','previous_review','verification'}
+        if kind=='baseline_analysis':allowed=set(requires)
+        if kind=='design_arbiter':
+            require(blind_proposals and blind_proposals.get('target_phase') in ('plan','design'), 'missing blind proposals')
+            allowed = ({'research','metrics'} if blind_proposals['target_phase']=='plan'
+                       else {'baseline','replication','metrics','baseline_analysis'})
+            requires = {alias: alias for alias in allowed if alias != 'baseline_analysis' or alias in parents}
         require(set(requires)<=set(parents)<=allowed,'missing or unapproved upstream input')
         for parent in parents.values():stage_id(parent)
         refs={a:{'stage':p,'sha256':digest((self.store/'stages'/p/'receipt.json').read_bytes())} for a,p in parents.items()}
@@ -210,6 +221,20 @@ class Pilot:
                   stage=stage,run=data['meta']['run'],kind=kind,parents=refs,requires=requires,
                   goal_sha256=data['goal_sha256'],role_sha256=data['roles'][role],
                   files=['report.md','handoff.json','evidence.json',*extra_files],evidence_required=required_ids(kind))
+        if kind=='design_arbiter':
+            stage_id(blind_proposals['pair'])
+            for slot in ('proposal_a','proposal_b'):
+                require(digest(supplied[slot+'/report.md'])==blind_proposals[slot+'_sha256'], 'blind proposal digest differs')
+            spec['blind_proposals']=blind_proposals
+        if kind in ('gemini_draft','opus_draft') and 'design-arbiter' in data['roles']:
+            spec['blind_draft']=True
+        design_smoke = kind in ('design','design_review') and 'baseline-analysis' in data['roles']
+        if design_smoke:
+            spec['design_smoke']=True
+            spec['evidence_required'].append('author-smoke' if kind=='design' else 'reviewer-smoke')
+            if kind=='design_review':
+                spec['files'].append('smoke-log.json')
+        remote = data.get('execution_target_sha256') and admission.remote_kind(kind, design_smoke)
         if 'template' in data['meta']:
             spec['template'] = data['meta']['template']
             if kind in ('plan', 'review', 'baseline', 'replication'):
@@ -219,11 +244,18 @@ class Pilot:
                 )
         if data.get('execution_target_sha256'):
             spec['execution_target_sha256'] = data['execution_target_sha256']
-            if kind in REMOTE_KINDS:
+            if remote:
                 spec['execution_facts_sha256'] = data['facts']
+            if design_smoke:
+                require(source_base and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', source_base), 'missing frozen smoke base')
+                spec['source_base']=source_base
             if kind in ('review','baseline','replication'):
                 plan=load(self.store/'stages'/parents['plan']/'receipt.json')
                 spec['execution_bench_sha256'] = plan['files']['bench.py']
+            if design_smoke and kind=='design_review':
+                design=load(self.store/'stages'/parents['design']/'receipt.json')
+                spec['execution_bench_sha256']=design['files']['verify.py']
+                require(design['remote_execution']['source_base']==source_base, 'design review uses a different frozen base')
             if kind in ('baseline','replication','candidate_verification'):
                 spec['files'].append('remote-execution.json')
         correction={}
@@ -257,9 +289,6 @@ class Pilot:
             spec['continue_from']=expected
         if kind=='plan' and 'previous_plan' in parents:
             require(follow and 'previous_review' in parents,'revision requires the previous author and review')
-            history=load(self.store/'stages'/parents['previous_review']/'receipt.json')
-            require(history['kind']=='review' and history['decision']=={'verdict':'changes_requested','subject_sha256':refs['previous_plan']['sha256']},
-                    'revision has no matching returned review')
 
         if kind=='review':
             current_plan=load(self.store/'stages'/parents['plan']/'receipt.json')
@@ -272,6 +301,8 @@ class Pilot:
             spec["criteria_ids"]=[r["id"] for r in json.loads(supplied["criteria.json"])]
         if supplied and "checkout.json" in supplied:
             spec["checkout"]=json.loads(supplied["checkout.json"])
+        if design_smoke and not remote:
+            require(spec.get('checkout', {}).get('base')==source_base and source_base, 'missing frozen smoke checkout')
         if kind=='candidate_verification' and data.get('execution_target_sha256'):
             candidate=load(self.store/'stages'/parents['candidate']/'files/handoff.json')
             spec['candidate']={'commit':candidate['candidate_sha'],'base':candidate['base_sha'],'tree':candidate['candidate_tree'],'patch_sha256':load(self.store/'stages'/parents['candidate']/'receipt.json')['files']['candidate.patch']}
@@ -287,7 +318,7 @@ class Pilot:
         immutable(job/'AGENTS.md',admission.safe_file(self.store/'anchor','workflow.md').read_bytes())
         immutable(job/'CLAUDE.md',b'@AGENTS.md\n')
         for name,expected in data['helpers'].items():
-            if name in REMOTE_HELPERS and (kind not in REMOTE_KINDS or (repair and kind in ('baseline','replication','candidate_verification'))):
+            if name in REMOTE_HELPERS and (not remote or (repair and kind in admission.MEASUREMENT_KINDS)):
                 continue
             content=admission.safe_file(self.control,name).read_bytes()
             require(digest(content)==expected,'frozen task helper changed: '+name)
@@ -305,7 +336,7 @@ class Pilot:
             if kind in ('baseline', 'replication'):
                 action += (' 将 inputs/prior-delivery/results.json 逐字节复制到 out/results.json，保留原测量身份。'
                            '本单正式测量次数为 0。只从已有原件生成缺少的校验清单或引用。原件无法恢复时报告阻断。')
-            elif kind in ('plan', 'review'):
+            elif kind in admission.SMOKE_AUTHORS or kind in admission.SMOKE_REVIEWERS:
                 action += (' 沿用可追溯的原始证据。审核裁决与问题矛盾时，由原审核者按 inputs/role.md 校正。'
                            '若缺失的证据必须重新取得，只执行相应的不计时 smoke 或命令检查，记录本次身份与结果。'
                            '其他无法恢复的凭据报给协调器。')
@@ -315,11 +346,15 @@ class Pilot:
                 action += PLAN_OUTPUT[data['meta'].get('template')]
             if kind=='plan' and not correction.get('reuse/bench.py'):
                 action += ' 本次无已审脚本种子，根据冻结目标和事实设计。'
-        if spec.get('execution_target_sha256') and kind in REMOTE_KINDS:
+        if design_smoke:
+            action += (' 登记 author-smoke，保存实际命令、返回值和结论。' if kind=='design' else
+                       ' 登记 reviewer-smoke 并引用 smoke-log.json。批准须提供成功的实跑日志。'
+                       ' 无法运行时记录 not_run、具体原因与阻断项。')
+        if remote:
             if kind=='candidate_verification':
                 if repair:action += ' 补交验证报告时保留原候选远端测量，禁止新增测量。'
                 else:action += ' 在本任务目录运行 python3 -B remote_experiment.py run --task 本任务Task --dispatch 本任务Dispatch，随后完成独立正确性检验。'
-            elif kind in ('baseline','replication','candidate_verification'):
+            elif kind in ('baseline','replication'):
                 if repair:
                     action += ' 将 prior-delivery 中协调器核对的 remote-execution.json 和原 results.json 一起复制到 out/。'
                 else:
@@ -328,24 +363,28 @@ class Pilot:
                               'out/remote-execution.json 和 out/SHA256SUMS。SSH 异常时用 collect 读取同一任务的状态。'
                               '避免另建正式测量或在本机替跑。复验者只读本单授权材料。')
             else:
-                action += (' 本轮在指定 SSH 主机验证。作者将当前脚本保存为 out/bench.py，审核者使用 inputs/plan/bench.py。'
+                subject = admission.SMOKE_REVIEWERS.get(kind)
+                script = ('inputs/' + subject + '/' + admission.SMOKE_AUTHORS[subject] if subject else
+                          'out/' + admission.SMOKE_AUTHORS[kind])
+                action += (f' 本轮在指定 SSH 主机验证 {script}。'
                            '在任务目录运行 python3 -B remote_experiment.py smoke --mode smoke --task 本任务Task --dispatch 本任务Dispatch。'
                            '保留 out/remote-smoke.json 和 out/remote-smoke-execution.json，'
-                           '在本阶段证明中写实际命令、退出码和检查项；正式运行同机通过 remote_experiment.py run。'
+                           '在本阶段证明中写实际命令、退出码和检查项。'
                            '审核无法烟测可据实退回。' if not repair else
                            ' 对已有合格烟测，复用 prior-delivery 的 remote-smoke.json 与 remote-smoke-execution.json；'
                            '若确需新烟测，使用当前身份和远端 smoke 命令。')
         need=', '.join(spec['evidence_required']) or '无必填 ID'
+        proof_guide = PROOF_GUIDE.get(kind, '' if spec['evidence_required'] else '纯文字研究或指标无证据时允许 items 为空。')
         prompt=f"""你是 Orca {kind} Agent。切换到本任务 {job}，读取 assignment.json、inputs/workflow.md、inputs/goal.md、inputs/role.md 及 inputs/ 内的获派材料，只写 out/、自己的临时目录及本单明确授权的源码副本。按任务类型和冻结目标完成工作，由协调器派给下游。
 {action}
 {fix}
-把 {spec['files']} 保存到 out/。证据 ID：{need}。{PROOF_GUIDE.get(kind,'纯文字研究或指标无证据时允许 items 为空。')}
+把 {spec['files']} 保存到 out/。证据 ID：{need}。{proof_guide}
 evidence.json 使用 {{"version":1,"items":[{{"id":"…","path":"…","sha256":"文件原始字节的完整小写SHA256"}}]}}。正式引用均写为报告中的可点击相对链接 [结论依据](proof/file.json "evidence:ID")，随包文件路径须真实存在于 out/。使用本任务自带的 python3 -B evidence.py create --work out [--item ID=相对路径 ...] 计算实际摘要，并将输出的可点击链接放入报告正文。统计核验文件纳入清单。用 python3 -B record.py --task 本任务原生Task --dispatch 本任务原生Dispatch [--data 业务字段JSON文件路径] 生成 handoff.json 并按 Orca 规则 worker_done，合法的 changes_requested 也算本次审核交付成功。
 Placement: local Orca workspace. Only approved experiments use the selected SSH target."""
         prompt_path=self.control/'specs'/(stage+'.txt')
         immutable(prompt_path,prompt.encode())
         dispatch_lineage.check(self.store,spec,reserve=True)
-        return self.transport().dispatch(stage,profile,prompt_path,list(dict.fromkeys(parents.values())),follow)
+        return self.transport().dispatch(stage,route or profile,prompt_path,list(dict.fromkeys(parents.values())),follow)
 
     def reject(self, spec, job, done, error):
         stage=spec['stage']
@@ -353,7 +392,7 @@ Placement: local Orca workspace. Only approved experiments use the selected SSH 
         dest.mkdir(parents=True,exist_ok=True)
         # Save only assigned outputs and evidence explicitly identified by this producer.
         names=set(spec['files'])
-        if spec.get('execution_target_sha256') and spec['kind'] in ('plan','review'):
+        if spec.get('execution_target_sha256') and (spec['kind'] in admission.SMOKE_AUTHORS or spec['kind'] in admission.SMOKE_REVIEWERS):
             names.update(('remote-smoke.json','remote-smoke-execution.json'))
         evidence=job/'out/evidence.json'
         if evidence.is_file() and not evidence.is_symlink():
@@ -387,11 +426,11 @@ Placement: local Orca workspace. Only approved experiments use the selected SSH 
     def confirm_remote(self, data, spec, job, done):
         from remote_experiment import fetch_result, receipt_bytes
         kind = spec['kind']
-        if kind=='review' and load(job/'out/handoff.json').get('verdict')=='changes_requested':
+        if kind in admission.SMOKE_REVIEWERS and load(admission.safe_file(job/'out','handoff.json')).get('verdict')=='changes_requested':
             return
         checkpoint = self.store/'remote-verifications'/(spec['stage']+'.json')
         assignment_hash = digest(admission.encode(spec))
-        smoke = kind in ('plan','review')
+        smoke = kind in admission.SMOKE_AUTHORS or kind in admission.SMOKE_REVIEWERS
         recover = not smoke and not spec.get('technical_repair')
         missing = []
         if recover:
@@ -430,12 +469,13 @@ Placement: local Orca workspace. Only approved experiments use the selected SSH 
             immutable(projection/'assignment.json',encoded(origin))
             immutable(projection/'inputs/execution-target.json',target_bytes)
             install_inputs(projection/'inputs/facts',facts)
-            if kind=='plan':
+            if kind in admission.SMOKE_AUTHORS:
                 # The independent remote receipt must match the script finally offered for publication.
-                immutable(projection/'out/bench.py',admission.safe_file(job/'out','bench.py').read_bytes())
+                filename=admission.SMOKE_AUTHORS[kind]
+                immutable(projection/'out'/filename,admission.safe_file(job/'out',filename).read_bytes())
             else:
-                key='design' if kind=='candidate_verification' else 'plan'
-                filename='verify.py' if kind=='candidate_verification' else 'bench.py'
+                key='design' if kind=='candidate_verification' else admission.SMOKE_REVIEWERS.get(kind,'plan')
+                filename=admission.SMOKE_AUTHORS[key]
                 plan = self.store/'stages'/spec['parents'][key]['stage']
                 require(digest((plan/'receipt.json').read_bytes())==spec['parents'][key]['sha256'],'approved plan changed')
                 script = admission.safe_file(plan/'files',filename).read_bytes()
@@ -479,7 +519,8 @@ Placement: local Orca workspace. Only approved experiments use the selected SSH 
         require(digest(admission.safe_file(job/'inputs','workflow.md').read_bytes())==data['workflow_sha256'],
                 'worker workflow rules changed after dispatch')
         require(spec.get('execution_target_sha256')==data.get('execution_target_sha256'),'assignment SSH target changed')
-        if spec.get('execution_target_sha256') and spec['kind'] in REMOTE_KINDS:
+        remote = spec.get('execution_target_sha256') and admission.remote_kind(spec['kind'], spec.get('design_smoke'))
+        if remote:
             target=admission.safe_file(job/'inputs','execution-target.json').read_bytes()
             require(digest(target)==data['execution_target_sha256'], 'mounted SSH target changed')
         done=self.transport().status(stage)
@@ -496,7 +537,7 @@ Placement: local Orca workspace. Only approved experiments use the selected SSH 
             require(done.get('follow_up_of')==prior['dispatch'] and done['session']==prior['session']
                     and done['task']!=prior['task'] and done['dispatch']!=prior['dispatch'],'technical correction lost original author')
         try:
-            if spec.get('execution_target_sha256') and spec['kind'] in REMOTE_KINDS:
+            if remote:
                 from remote_experiment import RemotePending
                 try:
                     self.confirm_remote(data,spec,job,done)

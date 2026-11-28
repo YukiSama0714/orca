@@ -7,6 +7,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { useTranslate } from '@/i18n/use-translate'
 import type { AiInfraDecision, AiInfraRun } from '../../../../shared/ai-infra/workflow'
+import { revealStage } from './AiInfraRunProgress'
 import { AiInfraSelect } from './AiInfraSelect'
 
 export function AiInfraDecisionForm({
@@ -21,18 +22,27 @@ export function AiInfraDecisionForm({
   const t = useTranslate()
   const [decision, setDecision] = useState('')
   const [note, setNote] = useState('')
-  const [criteria, setCriteria] = useState('')
+  const [criteria, setCriteria] = useState(gate.currentCriteria ?? '')
   const [repository, setRepository] = useState('')
   const [commit, setCommit] = useState('')
   const [designRoute, setDesignRoute] = useState<AiInfraDecision['designRoute']>()
   const isApproval = gate.id === 'G1' && decision === 'approve'
+  const isAmendment = decision === 'amend_criteria'
+  const criteriaRequired = isApproval || isAmendment
   const isDevelopment = gate.id === 'G2' && decision === 'develop'
   const noteRequired =
-    (decision === 'supplement' || decision === 'revise') && gate.id !== 'review_budget'
+    isAmendment ||
+    (['supplement', 'revise', 'revise_design', 'replan_baseline'].includes(decision) &&
+      gate.id !== 'review_budget')
   const choices = useAiInfraDecisionLabels()
+  const isTriage = gate.id === 'review_budget'
+  const adviceStageId = isTriage ? gate.triageStageId : gate.analysisStageId
+  const recommendation = gate.recommendation
+    ? (choices[gate.recommendation] ?? gate.recommendation)
+    : undefined
   const canSubmit =
     gate.choices.includes(decision) &&
-    (!isApproval || Boolean(criteria.trim())) &&
+    (!criteriaRequired || Boolean(criteria.trim())) &&
     (!noteRequired || Boolean(note.trim()))
   return (
     <form
@@ -46,7 +56,7 @@ export function AiInfraDecisionForm({
           token: gate.token,
           decision,
           note: note.trim() || undefined,
-          criteria: isApproval ? criteria.trim() : undefined,
+          criteria: criteriaRequired ? criteria.trim() : undefined,
           repository: isDevelopment ? repository.trim() || undefined : undefined,
           commit: isDevelopment ? commit.trim() || undefined : undefined,
           designRoute: isApproval || isDevelopment ? designRoute : undefined
@@ -65,6 +75,40 @@ export function AiInfraDecisionForm({
           )}
         </p>
       )}
+      {(gate.summary || gate.proposedAmendment) && (
+        <div className="space-y-2 rounded-md border border-border p-3 text-sm">
+          {gate.summary && <p className="whitespace-pre-wrap break-words">{gate.summary}</p>}
+          {gate.proposedAmendment && (
+            <div>
+              <p className="font-medium">{t('aiInfra.proposedAmendment', 'Proposed amendment')}</p>
+              <p className="whitespace-pre-wrap break-words">{gate.proposedAmendment}</p>
+            </div>
+          )}
+          {recommendation && (
+            <p className="text-muted-foreground">
+              {isTriage
+                ? t('aiInfra.triageRecommendation', 'Triage recommendation · {{decision}}', {
+                    decision: recommendation
+                  })
+                : t('aiInfra.analysisRecommendation', 'Analysis recommendation · {{decision}}', {
+                    decision: recommendation
+                  })}
+            </p>
+          )}
+          {adviceStageId && (
+            <Button
+              type="button"
+              variant="link"
+              size="inlineInherit"
+              onClick={() => revealStage(adviceStageId)}
+            >
+              {isTriage
+                ? t('aiInfra.viewTriageStage', 'Go to triage stage')
+                : t('aiInfra.viewAnalysisStage', 'Go to analysis stage')}
+            </Button>
+          )}
+        </div>
+      )}
       <AiInfraSelect
         label={t('aiInfra.decision', 'Decision')}
         value={decision || 'pending-choice'}
@@ -74,7 +118,7 @@ export function AiInfraDecisionForm({
           ...gate.choices.map((value) => ({ value, label: choices[value] ?? value }))
         ]}
       />
-      {isApproval && (
+      {criteriaRequired && (
         <div className="space-y-2">
           <Label htmlFor="infra-criteria">
             {t('aiInfra.criteria', 'Acceptance criteria, trade-offs and budget')}
@@ -82,6 +126,7 @@ export function AiInfraDecisionForm({
           <Textarea
             id="infra-criteria"
             required
+            maxLength={24000}
             value={criteria}
             onChange={(e) => setCriteria(e.target.value)}
           />
@@ -127,13 +172,16 @@ export function AiInfraDecisionForm({
       )}
       <div className="space-y-2">
         <Label htmlFor="infra-note">
-          {noteRequired
-            ? t('aiInfra.changes', 'Requested changes')
-            : t('aiInfra.note', 'Decision note (optional)')}
+          {isAmendment
+            ? t('aiInfra.amendmentReason', 'Reason for amending the criteria')
+            : noteRequired
+              ? t('aiInfra.changes', 'Requested changes')
+              : t('aiInfra.note', 'Decision note (optional)')}
         </Label>
         <Textarea
           id="infra-note"
           required={noteRequired}
+          maxLength={24000}
           value={note}
           onChange={(e) => setNote(e.target.value)}
         />

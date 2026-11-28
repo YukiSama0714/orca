@@ -7,6 +7,7 @@ import {
   getWorkflow,
   advanceWorkflow,
   decideWorkflow,
+  distillWorkflowLessons,
   readWorkflowArtifact,
   readWorkflowTaskContext,
   readWorkflowTaskMaterial,
@@ -31,6 +32,7 @@ export function registerAiInfraHandlers() {
   handle('create', (input) => createWorkflow(aiInfraCreate.parse(input)))
   handle('probe', (target) => probeExperimentTarget(aiInfraSsh.parse(target)))
   handle('decide', (id, input) => decideWorkflow(z.uuid().parse(id), aiInfraDecision.parse(input)))
+  handle('distillLessons', (id) => distillWorkflowLessons(z.uuid().parse(id)))
   handle('context', (id, stage) =>
     readWorkflowTaskContext(z.uuid().parse(id), z.string().min(1).max(160).parse(stage))
   )

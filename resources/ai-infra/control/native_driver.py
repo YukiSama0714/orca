@@ -1,5 +1,6 @@
 """Read and dispatch against the exact Orca runtime that owns this run."""
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,20 @@ MODELS = {
 }
 
 SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def activity_ms(value):
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            return int(stamp.timestamp() * 1000)
+        except (ValueError, OverflowError):
+            pass
+    return 0
 
 
 def dispatch_session(dispatch):
@@ -124,6 +139,11 @@ class NativeDriver:
     def dispatch(self, stage, route, prompt, dependencies, follow=None):
         prior = self.file(stage, "start")
         agent, model = model_route(self.meta, route)
+        previous = self.status(follow) if follow else None
+        if previous is not None:
+            if previous.get("native_status") != "completed":
+                raise ValueError("original Dispatch is incomplete")
+            agent, model = previous.get("provider") or agent, previous["model"]
         intent = self.file(stage, "intent")
         body = {
             "stage": stage,
@@ -162,9 +182,7 @@ class NativeDriver:
                     exact = self.invoke(
                         "worker-show", "--dispatch", j["dispatch_id"], "--full"
                     )["dispatch"]
-                    expected_parent = (
-                        self.status(follow)["dispatch"] if follow else None
-                    )
+                    expected_parent = previous["dispatch"] if previous else None
                     if (exact["taskId"], exact["runId"], exact.get("followUpOf")) == (
                         j["id"],
                         self.meta["run"],
@@ -196,10 +214,7 @@ class NativeDriver:
         if unsent.exists():
             unsent.unlink()
         try:
-            if follow:
-                previous = self.status(follow)
-                if previous.get("native_status") != "completed":
-                    raise ValueError("original Dispatch is incomplete")
+            if previous:
                 receipt = self.invoke(
                     "send",
                     *common,
@@ -282,15 +297,17 @@ class NativeDriver:
             if session:
                 pending["session"] = session
             turn = observed.get("turnReceipt") or {}
-            if (
-                session and (turn.get("task"), turn.get("dispatch"), turn.get("session"))
-                == (task, dispatch, session.removeprefix("orca_session_id:"))
-                and turn.get("kind") in ("waiting_worker_receipt", "provider_usage_limit")
-                and type(turn.get("endedAt")) is int and turn["endedAt"] > 0
+            if not session or (turn.get("task"), turn.get("dispatch"), turn.get("session")) != (
+                task, dispatch, session.removeprefix("orca_session_id:")
             ):
-                pending["wait"] = {"kind": turn["kind"], "endedAt": turn["endedAt"]}
+                turn = {}
+            ended = activity_ms(turn.get("endedAt"))
+            if ended and turn.get("kind") in ("waiting_worker_receipt", "provider_usage_limit"):
+                pending["wait"] = {"kind": turn["kind"], "endedAt": ended}
                 if turn["kind"] == "provider_usage_limit" and type(turn.get("retryAt")) is int and turn["retryAt"] > 0:
                     pending["wait"]["retryAt"] = turn["retryAt"]
+            if activity := max(ended, activity_ms(d.get("updatedAt")), activity_ms(d.get("dispatchedAt"))):
+                pending["lastActivityAt"] = activity
             return pending
         # Expand only on completed Dispatches, so newer unrelated mail cannot hide the receipt.
         limit = 64
@@ -336,7 +353,8 @@ class NativeDriver:
             None,
         )
         if not job or job["status"] not in ("completed", "failed"):
-            return {"state": "await_native_settlement", "session": session}
+            return {"state": "await_native_settlement", "session": session,
+                    "lastActivityAt": activity_ms(d.get("completedAt"))}
         original = load(self.file(stage, "intent"))
         if original["follow_up_of"]:
             old = self.status(original["follow_up_of"])

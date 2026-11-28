@@ -8,6 +8,8 @@ Orca_plus AI Infra · 基线阶段
 
 选定题目、冻结目标与事实、调研与指标交付。任务有 inputs/reuse 时另读模板脚本和来源说明。
 
+若收到 `inputs/arbiter/report.md`，用 `inputs/arbiter-unblinding.json` 对照两份草稿，落实裁决的采纳项。G2 退回重做基线时，阅读 `inputs/decisions.json` 的 `replan_baseline` 用户备注、上一轮测量和随单分析，修订 `report.md` 与 `bench.py`，再提交独立审核。
+
 ## 本轮职责
 
 检查候选脚本的当前源码、工作负载、计时边界和输出契约。能复用时从受控副本开始，写清沿用和更新之处；不匹配就围绕当前目标设计。正常设计任务中，无论脚本是否改动，都提交本轮方案，在自己的新目录验证命令。
@@ -19,6 +21,8 @@ Orca_plus AI Infra · 基线阶段
 ## 下游与决定权
 
 独立 Astra 审阅本轮方案。业务退回后续接原会话，从 `inputs/previous_review/handoff.json` 读取前一轮未结阻断。在新版 `handoff.json` 顶层提交 `responses` 数组，每个未结编号恰有一项，如 `{"id":"B-01","response":"在队尾加入负载对照，见计划第 3 节。"}`。技术补件只修交付问题；若缺少可恢复的不计时自测凭据，可在新目录重跑 smoke 并标明来源。
+
+上一轮审核已通过时，`responses` 留空或省略。
 
 ## 选择 SSH 时
 

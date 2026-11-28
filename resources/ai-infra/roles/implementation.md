@@ -4,4 +4,6 @@
 
 创建本地候选提交。在 handoff.json 记录 base_sha、candidate_sha 和 candidate_tree。提交由基线到该提交产生的完整二进制 Git diff 作 candidate.patch，在 evidence.json 登记为 candidate-patch，附 report.md。独立审码与验证使用同一候选的各自副本。
 
-若收件含 previous_code_review，按每个未结 ID 在 responses 写 id、response 和修订依据。若由用户通过 G3 要求修改，读用户意见、上一版候选和 assessment。提交新版后两条验收分支重新核对。
+返工时阅读用户决定、上一版候选及随单提供的审核、验证、评估和僵局分析。若 `previous_code_review` 有未结阻断，按 ID 在 `responses` 写回应和修订依据。若审核无未结阻断，可省略 `responses` 或填写空数组。
+
+实现设计修改获批后，新实现从获批基线提交开始。原作者续接时沿用上一轮 checkout。每个候选都需审码，SSH 正式验证在审码通过后派发，本机验证与审码并行。

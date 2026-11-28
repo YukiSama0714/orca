@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,15 +34,16 @@ def regular(path):
 
 def get_contract(job, target, identity, mode):
     spec = json.loads(regular(job / "assignment.json"))
+    kind = spec["kind"]
     if (not isinstance(identity, dict) or set(identity) != {"run", "task", "dispatch"}
             or not all(isinstance(v, str) and v for v in identity.values()) or identity["run"] != spec["run"]):
         raise ValueError("experiment requires this Run and native Task/Dispatch identities")
     if mode == "full":
-        if spec["kind"] not in ("baseline", "replication", "candidate_verification") or "technical_repair" in spec:
+        if kind not in ("baseline", "replication", "candidate_verification") or "technical_repair" in spec:
             raise ValueError("full execution is only available for original baseline and replication tasks")
         if not spec.get("parents", {}).get("approval", {}).get("sha256"):
             raise ValueError("formal execution requires an approved plan")
-    elif mode != "smoke" or spec["kind"] not in ("plan", "review"):
+    elif mode != "smoke" or kind not in ("plan", "review", "design", "design_review"):
         raise ValueError("smoke execution requires an author or reviewer task")
     target_bytes = regular(job / "inputs/execution-target.json")
     if (digest(target_bytes) != spec.get("execution_target_sha256")
@@ -51,21 +53,26 @@ def get_contract(job, target, identity, mode):
     facts_sha = {name: digest(data) for name, data in facts.items()}
     if not facts or facts_sha != spec.get("execution_facts_sha256"):
         raise ValueError("remote experiment facts differ from frozen assignment")
-    if spec["kind"] == "plan":
-        bench = regular(job / "out/bench.py")
+    if kind in ("plan", "design"):
+        bench = regular(job / ("out/verify.py" if kind == "design" else "out/bench.py"))
         plan_sha = None
     else:
-        candidate = spec["kind"] == "candidate_verification"
-        bench = regular(job / ("inputs/design/verify.py" if candidate else "inputs/plan/bench.py"))
-        plan_sha = spec["parents"]["design" if candidate else "plan"]["sha256"]
+        design = kind in ("design_review", "candidate_verification")
+        bench = regular(job / ("inputs/design/verify.py" if design else "inputs/plan/bench.py"))
+        plan_sha = spec["parents"]["design" if design else "plan"]["sha256"]
         if digest(bench) != spec.get("execution_bench_sha256"):
             raise ValueError("benchmark script differs from frozen assignment")
-    contract = dict(version=1, mode=mode, stage=spec["stage"], kind=spec["kind"], identity=identity,
+    contract = dict(version=1, mode=mode, stage=spec["stage"], kind=kind, identity=identity,
                     target_sha256=digest(target_bytes), plan_sha256=plan_sha, bench_sha256=digest(bench),
                     facts_sha256=facts_sha,
                     source_root=target.get("source_root"))
     files = {"bench.py": bench, **{"facts/" + name: data for name, data in facts.items()}}
-    if spec["kind"] == "candidate_verification":
+    if kind in ("design", "design_review"):
+        base = spec.get("source_base", "")
+        if not target["source_root"] or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+            raise ValueError("design smoke requires a frozen commit and an SSH source checkout")
+        contract["source_base"] = base
+    if kind == "candidate_verification":
         contract["candidate"] = spec["candidate"]
         contract["approval_sha256"] = spec["parents"]["design_approval"]["sha256"]
         patch = regular(job / "inputs/candidate/candidate.patch")

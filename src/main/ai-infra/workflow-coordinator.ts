@@ -17,13 +17,22 @@ export async function prepareLocalCoordinator(
   const routes = new Map<'antigravity' | 'claude' | 'codex', { id: string; roles: string }[]>([
     [
       'antigravity',
-      [{ id: 'gemini-4-neon', roles: 'Shared facts, research and independent design' }]
+      [
+        {
+          id: 'gemini-4-neon',
+          roles:
+            'Shared facts, external research, synthesis, independent design, triage and meta-review'
+        }
+      ]
     ],
     [
       'codex',
       [
-        { id: 'gpt-6.2-astra', roles: 'Plan review' },
-        { id: 'gpt-6.2-sol', roles: 'Metrics, implementation and verification' }
+        {
+          id: 'gpt-6.2-astra',
+          roles: 'Proposal arbitration, baseline analysis, plan review, code review and assessment'
+        },
+        { id: 'gpt-6.2-sol', roles: 'Codebase research, metrics, implementation and verification' }
       ]
     ]
   ])

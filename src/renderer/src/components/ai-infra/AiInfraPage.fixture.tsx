@@ -20,7 +20,17 @@ const baseline: AiInfraRun = {
   phase: 'G2',
   status: 'awaiting_decision',
   updatedAt: '2026-11-27T10:00:00Z',
-  gate: { id: 'G2', token: 'fixture-g2', choices: ['develop', 'supplement', 'stop'] },
+  gate: {
+    id: 'G2',
+    token: 'fixture-g2',
+    choices: ['develop', 'replan_baseline', 'amend_criteria', 'supplement', 'stop'],
+    summary:
+      'The replication confirmed request order, but queue latency varied at the longest load. Repeat with a fixed arrival rate.',
+    recommendation: 'replan_baseline',
+    currentCriteria: 'Preserve exact request order at both queue lengths.',
+    proposedAmendment: 'State the arrival rate for each queue length before comparing latency.',
+    analysisStageId: 's007-baseline_analysis'
+  },
   decisions: [
     {
       id: 'fixture-g1-accepted',
@@ -48,6 +58,13 @@ const baseline: AiInfraRun = {
       model: 'GPT-6.2-Sol',
       status: 'sealed',
       artifacts: ['report.md', 'results.json']
+    },
+    {
+      id: 's007-baseline_analysis',
+      role: 'baseline_analysis',
+      model: 'GPT-6.2-Astra',
+      status: 'sealed',
+      artifacts: ['report.md']
     }
   ]
 }
@@ -56,9 +73,22 @@ export const developmentDecision = defineFixture({
   width: 720,
   render: () => (
     <div className="bg-background p-6 text-foreground">
-      <AiInfraRunDetail run={baseline} busy={false} onAdvance={() => {}} onDecide={() => {}} />
+      <AiInfraRunDetail
+        run={baseline}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+        onDistillLessons={() => {}}
+      />
     </div>
-  )
+  ),
+  interact: (frame) => {
+    const select = frame.querySelector('select')
+    if (select) {
+      select.value = 'amend_criteria'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+  }
 })
 
 export const parallelCandidateChecks = defineFixture({
@@ -79,13 +109,13 @@ export const parallelCandidateChecks = defineFixture({
               status: 'sealed',
               artifacts: []
             },
-            ...baseline.stages,
             {
               id: 's014-code_review',
               role: 'code_review',
-              model: 'gpt-6.2-sol',
+              model: 'gpt-6.2-astra',
               status: 'running',
-              artifacts: []
+              artifacts: [],
+              wait: { kind: 'stalled', endedAt: Date.UTC(2026, 10, 27), stalled: true }
             },
             {
               id: 's015-candidate_verification',
@@ -100,6 +130,49 @@ export const parallelCandidateChecks = defineFixture({
         busy={false}
         onAdvance={() => {}}
         onDecide={() => {}}
+        onDistillLessons={() => {}}
+      />
+    </div>
+  )
+})
+
+export const reviewBudget = defineFixture({
+  width: 520,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          ...baseline,
+          phase: 'review_budget',
+          gate: {
+            id: 'review_budget',
+            token: 'fixture-review-budget',
+            choices: ['revise', 'revise_design', 'amend_criteria', 'stop'],
+            currentCriteria: baseline.gate?.currentCriteria,
+            summary:
+              'Both reviews found that cancelling a queued request can change request order. Update the design and verify.py to cover cancellation before the next implementation.',
+            recommendation: 'revise_design',
+            triageStageId: 's018-deadlock_triage'
+          },
+          decisions: [
+            ...(baseline.decisions ?? []),
+            { id: 'fixture-g2-accepted', gate: 'G2', decision: 'develop', note: '', subjects: {} }
+          ],
+          stages: [
+            ...baseline.stages,
+            {
+              id: 's018-deadlock_triage',
+              role: 'deadlock_triage',
+              model: 'gemini-4-neon',
+              status: 'sealed',
+              artifacts: ['report.md', 'handoff.json']
+            }
+          ]
+        }}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+        onDistillLessons={() => {}}
       />
     </div>
   )
@@ -139,6 +212,32 @@ export const factsDiscussion = defineFixture({
         busy={false}
         onAdvance={() => {}}
         onDecide={() => {}}
+        onDistillLessons={() => {}}
+      />
+    </div>
+  )
+})
+
+export const stoppedRun = defineFixture({
+  width: 520,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          ...baseline,
+          status: 'stopped',
+          phase: 'stop',
+          gate: undefined,
+          canDistillLessons: true,
+          decisions: [
+            ...(baseline.decisions ?? []),
+            { id: 'fixture-g2-stop', gate: 'G2', decision: 'stop', note: '', subjects: {} }
+          ]
+        }}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+        onDistillLessons={() => {}}
       />
     </div>
   )

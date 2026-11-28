@@ -7,6 +7,7 @@ export const aiInfraApi: AiInfraApi = {
   create: (input) => ipcRenderer.invoke('aiInfra:create', input),
   advance: (id) => ipcRenderer.invoke('aiInfra:advance', id),
   decide: (id, decision) => ipcRenderer.invoke('aiInfra:decide', id, decision),
+  distillLessons: (id) => ipcRenderer.invoke('aiInfra:distillLessons', id),
   readArtifact: (id, stageId, name) => ipcRenderer.invoke('aiInfra:artifact', id, stageId, name),
   readTaskContext: (id, stageId) => ipcRenderer.invoke('aiInfra:context', id, stageId),
   readIsolatedChat: (id, stageId, cursor) =>

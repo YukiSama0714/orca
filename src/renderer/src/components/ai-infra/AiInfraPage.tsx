@@ -189,6 +189,7 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
             busy={busy || loading}
             onDecide={(decision) => void act(() => api.decide(run.id, decision))}
             onAdvance={() => void act(() => api.advance(run.id))}
+            onDistillLessons={() => void act(() => api.distillLessons(run.id))}
           />
         )
       )}

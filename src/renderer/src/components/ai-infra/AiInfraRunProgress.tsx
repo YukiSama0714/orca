@@ -10,7 +10,10 @@ type Milestone = (typeof milestones)[number]
 
 function currentMilestone(run: AiInfraRun): Milestone | undefined {
   const decisions = run.decisions ?? []
-  const phase = (run.status === 'stopped' ? decisions.at(-1)?.gate : run.gate?.id) ?? run.phase
+  const phase =
+    run.phase === 'meta_review'
+      ? (decisions.at(-1)?.gate ?? 'G3')
+      : ((run.status === 'stopped' ? decisions.at(-1)?.gate : run.gate?.id) ?? run.phase)
   switch (phase) {
     case 'initialize':
       return undefined
@@ -23,14 +26,21 @@ function currentMilestone(run: AiInfraRun): Milestone | undefined {
     case 'archive':
       return 'G3'
     case 'research':
+    case 'research_codebase':
+    case 'research_external':
     case 'metrics':
       return 'research'
     case 'plan':
     case 'review':
     case 'baseline':
     case 'replication':
+    case 'baseline_analysis':
     case 'supplement':
       return 'baseline'
+    case 'design_arbiter':
+      return decisions.some((d) => d.gate === 'G2' && d.decision === 'develop')
+        ? 'development'
+        : 'baseline'
     case 'design':
     case 'design_review':
     case 'implementation':
@@ -45,13 +55,17 @@ function currentMilestone(run: AiInfraRun): Milestone | undefined {
       if (decisions.some((d) => d.gate === 'G1' && d.decision === 'approve')) {
         return 'baseline'
       }
-      return run.stages.length > 0 && run.stages.every((stage) => stage.role === 'facts')
+      return run.stages.some((stage) => stage.role === 'facts') &&
+        run.stages.every((stage) => stage.role === 'facts' || stage.role === 'meta_review')
         ? 'facts'
         : 'research'
   }
 }
 
 function workerStatus(t: Translate, stage: AiInfraStage): string {
+  if (stage.wait?.kind === 'stalled' || stage.wait?.stalled) {
+    return t('aiInfra.progress.stalled', 'May be stalled')
+  }
   if (stage.wait?.kind === 'provider_usage_limit') {
     return t('aiInfra.progress.usageLimit', 'Waiting for provider quota')
   }
@@ -65,7 +79,7 @@ export function aiInfraStageAnchor(id: string): string {
   return `ai-infra-stage-${id}`
 }
 
-function revealStage(id: string) {
+export function revealStage(id: string) {
   const row = document.getElementById(aiInfraStageAnchor(id))
   row?.focus({ preventScroll: true })
   row?.scrollIntoView({ block: 'center' })
@@ -91,7 +105,11 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
   const activeWorkers =
     endedEarly || run.status === 'completed'
       ? []
-      : run.stages.filter((stage) => stage.status === 'running' || stage.status === 'ready')
+      : run.stages.filter(
+          (stage) =>
+            (stage.status === 'running' || stage.status === 'ready') &&
+            (run.phase !== 'meta_review' || stage.role === 'meta_review')
+        )
 
   return (
     <section className="@container space-y-3 rounded-lg border border-border p-4">
