@@ -33,12 +33,6 @@ def require(condition, message):
         raise Rejected(message)
 
 
-def validate_proposed_amendment(handoff):
-    proposal = handoff.get("proposed_amendment")
-    require(proposal is None or (isinstance(proposal, str) and proposal.strip() and len(proposal) <= 4000),
-            "proposed_amendment must be nonblank and at most 4000 characters")
-
-
 def encode(obj):
     return (json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
@@ -83,31 +77,26 @@ def publish(temp, target):
     return True
 
 
-def init(store, run, goal, workflow=None, execution_target=None):
+def init(store, run, goal, workflow, execution_target=None):
     identity(run)
     store.mkdir(parents=True, exist_ok=True)
     anchor = store/"anchor"
     contents = goal.read_bytes()
-    record = {"run":run, "goal_sha256":digest(contents)}
-    if workflow is not None:
-        require(isinstance(workflow,bytes) and bool(workflow.strip()), "invalid workflow rules")
-        record.update(workflow_version="1.9",workflow_sha256=digest(workflow))
+    require(isinstance(workflow, bytes) and bool(workflow.strip()), "invalid workflow rules")
+    record = dict(run=run, goal_sha256=digest(contents), workflow_version="1.9", workflow_sha256=digest(workflow))
     if execution_target is not None:
-        require(workflow is not None, "SSH target requires bound workflow rules")
         record["execution_target_sha256"] = digest(execution_target)
     with tempfile.TemporaryDirectory(dir=store, prefix=".init-") as tmp:
         new = Path(tmp)/"anchor"
         new.mkdir()
         (new/"goal.md").write_bytes(contents)
-        if workflow is not None:
-            (new/"workflow.md").write_bytes(workflow)
+        (new/"workflow.md").write_bytes(workflow)
         if execution_target is not None:
             (new/"execution-target.json").write_bytes(execution_target)
         (new/"anchor.json").write_bytes(encode(record))
         publish(new, anchor)
     require(read(anchor/"anchor.json") == record and (anchor/"goal.md").read_bytes() == contents, "store already bound to a different goal/run")
-    if workflow is not None:
-        require(safe_file(anchor,"workflow.md").read_bytes()==workflow,"frozen workflow rules changed")
+    require(safe_file(anchor,"workflow.md").read_bytes()==workflow,"frozen workflow rules changed")
     if execution_target is not None:
         require(safe_file(anchor,"execution-target.json").read_bytes()==execution_target,"frozen SSH target changed")
     (store/"stages").mkdir(exist_ok=True)
@@ -118,13 +107,11 @@ def anchor_for(store, spec):
     anchor = store/"anchor"
     record = read(anchor/"anchor.json")
     expected = {"run":identity(spec["run"]), "goal_sha256":hash_format(spec["goal_sha256"])}
-    if record.get("workflow_version") == "1.9":
-        require(spec.get("workflow_version")=="1.9", "assignment workflow version differs from the Run")
-        expected.update(workflow_version="1.9",workflow_sha256=hash_format(spec.get("workflow_sha256")))
-        require(digest(safe_file(anchor,"workflow.md").read_bytes())==record.get("workflow_sha256"), "frozen workflow rules changed")
-    else:
-        require(spec.get("workflow_version") in (None,"1.7","1.8") and "workflow_sha256" not in spec,
-                "legacy Run cannot accept this workflow contract")
+    require(record.get("workflow_version") == spec.get("workflow_version") == "1.9",
+            "unsupported workflow version")
+    expected.update(workflow_version="1.9", workflow_sha256=hash_format(spec.get("workflow_sha256")))
+    require(digest(safe_file(anchor, "workflow.md").read_bytes()) == record.get("workflow_sha256"),
+            "frozen workflow rules changed")
     require(spec.get("execution_target_sha256") == record.get("execution_target_sha256"), "SSH target differs from Run anchor")
     if "execution_target_sha256" in record:
         expected["execution_target_sha256"] = digest(safe_file(anchor, "execution-target.json").read_bytes())
@@ -150,9 +137,8 @@ def checked_parents(store, spec):
         require(digest(body)==sha,"stale or substituted parent: "+stage)
         record = json.loads(body)
         require((record["stage"], record["run"], record["goal_sha256"]) == (stage, spec["run"], spec["goal_sha256"]), "parent identity or goal mismatch: "+stage)
-        if spec.get("workflow_version") == "1.9":
-            require(record.get("workflow_version") == "1.9" and record.get("workflow_sha256") == spec["workflow_sha256"],
-                    "parent workflow rules differ: " + stage)
+        require(record.get("workflow_version") == "1.9" and record.get("workflow_sha256") == spec["workflow_sha256"],
+                "parent workflow rules differ: " + stage)
         require(record.get("execution_target_sha256") == spec.get("execution_target_sha256"), "parent execution target differs: "+stage)
         for name, expected in record["files"].items():
             require(digest(safe_file(path/"files",name).read_bytes()) == expected, "frozen artifact changed: "+stage+"/"+name)
@@ -180,6 +166,14 @@ def check_plan_revision(refs, parents):
     )), "approved plan revision requires baseline and replication of that plan")
 
 
+def research_dependencies(parents):
+    if "research" in parents:
+        require(not {"codebase", "external"} & parents.keys(), "research and scout inputs cannot be mixed")
+        return {"research": "research"}
+    require({"codebase", "external"} <= parents.keys(), "requires both research scouts")
+    return {"codebase": "research_codebase", "external": "research_external"}
+
+
 def preflight(store, spec, session=None, *, require_reserved=False):
     identity(spec["stage"])
     evidence.contract(spec)
@@ -197,6 +191,12 @@ def preflight(store, spec, session=None, *, require_reserved=False):
         for alias in ("codebase", "external"):
             if alias in parents:
                 kinds[alias] = "research_" + alias
+    if spec["kind"] in ("metrics", "plan") or (
+        spec["kind"] == "design_arbiter" and spec.get("blind_proposals", {}).get("target_phase") == "plan"
+    ):
+        kinds.update(research_dependencies(parents))
+        if spec["kind"] != "metrics":
+            kinds["metrics"] = "metrics"
     if spec["kind"] == "meta_review":
         from development import META_REVIEW_PARENTS
         require(set(parents) <= set(META_REVIEW_PARENTS), "unapproved meta-review dependency")
@@ -207,21 +207,20 @@ def preflight(store, spec, session=None, *, require_reserved=False):
                 kinds[alias] = kind
     for name,kind in kinds.items():
         require(name in parents and parents[name]["kind"] == kind, "missing or wrong dependency: "+name)
-    if spec.get("workflow_version") == "1.9":
-        previous = parents.get("previous_review")
-        if previous and spec["kind"] in ("review", "plan"):
-            predecessor = "previous_plan" if spec["kind"] == "plan" else "previous_review"
-            route = "revision_predecessor" if "technical_repair" in spec else "continue_from"
-            require(spec.get(route) == predecessor, "revision must keep its original follow-up chain")
-        if spec["kind"] == "plan" and (previous or "previous_plan" in parents):
-            check_plan_revision(spec["parents"], parents)
-            require(not session or session == parents["previous_plan"]["done"]["session"], "revision lost original author")
-        if spec["kind"] == "review":
-            require(parents["plan"]["parents"].get("previous_review") == spec["parents"].get("previous_review"),
-                    "rereview must bind the previous review of this plan revision")
-            if previous:
-                require(previous["kind"] == "review" and (not session or session == previous["done"]["session"]),
-                        "rereview lost original reviewer")
+    previous = parents.get("previous_review")
+    if previous and spec["kind"] in ("review", "plan"):
+        predecessor = "previous_plan" if spec["kind"] == "plan" else "previous_review"
+        route = "revision_predecessor" if "technical_repair" in spec else "continue_from"
+        require(spec.get(route) == predecessor, "revision must keep its original follow-up chain")
+    if spec["kind"] == "plan" and (previous or "previous_plan" in parents):
+        check_plan_revision(spec["parents"], parents)
+        require(not session or session == parents["previous_plan"]["done"]["session"], "revision lost original author")
+    if spec["kind"] == "review":
+        require(parents["plan"]["parents"].get("previous_review") == spec["parents"].get("previous_review"),
+                "rereview must bind the previous review of this plan revision")
+        if previous:
+            require(previous["kind"] == "review" and (not session or session == previous["done"]["session"]),
+                    "rereview lost original reviewer")
     if spec["kind"] == "review" and session:
         require(session != parents["plan"]["done"]["session"], "reviewer is the author")
     if spec["kind"] in ("baseline", "replication"):
@@ -251,7 +250,7 @@ def freeze(store, spec, work, done):
     require(done["completed"] is True and done["outcome"] == "succeeded", "native task did not complete successfully")
     require((done["run"], done["stage"]) == (spec["run"],spec["stage"]), "native completion is for another stage/run")
     preflight(store, spec, done["session"], require_reserved=True)
-    if spec.get("workflow_version") == "1.9" and "technical_repair" in spec:
+    if "technical_repair" in spec:
         returned = spec["technical_repair"]
         require(isinstance(returned, dict) and returned.get("session") == done["session"]
                 and returned.get("dispatch") and done.get("follow_up_of") == returned["dispatch"]
@@ -266,11 +265,11 @@ def freeze(store, spec, work, done):
         files={}
         required_evidence=evidence.contract(spec)
         entries={}
-        if required_evidence is not None:
-            # Derive the copy list from the exact manifest bytes we publish.
+        manifest = work/evidence.MANIFEST
+        if evidence.MANIFEST in names or manifest.exists() or manifest.is_symlink():
             indexed=safe_file(work,evidence.MANIFEST).read_bytes()
             entries=evidence.items_from_bytes(indexed,required_evidence)
-            names=sorted(set(names) | {item["path"] for item in entries.values()})
+            names=sorted(set(names) | {evidence.MANIFEST} | {item["path"] for item in entries.values()})
             require(len({n.casefold() for n in names})==len(names), "case-colliding artifact names")
             (new/"files").mkdir()
             (new/"files"/evidence.MANIFEST).write_bytes(indexed)
@@ -307,11 +306,6 @@ def freeze(store, spec, work, done):
         if "continue_from" in spec:
             prev=read(store/"stages"/spec["parents"][spec["continue_from"]]["stage"]/"receipt.json")["done"]
             require(done.get("follow_up_of") == prev["dispatch"] and done["task"] != prev["task"] and done["dispatch"] != prev["dispatch"], "follow-up does not reference the original dispatch")
-        decision=None
-        if spec["kind"]=="review":
-            validate_proposed_amendment(handoff)
-            decision={k:handoff.get(k) for k in ("subject_sha256","verdict")}
-            require(decision["verdict"] in ("approved","changes_requested") and decision["subject_sha256"] == spec["parents"]["plan"]["sha256"], "review verdict or subject mismatch")
         canonical_done={k:done[k] for k in fields}
         for field in ("model","provider","resolvedModel"):
             if done.get(field):
@@ -320,7 +314,7 @@ def freeze(store, spec, work, done):
             canonical_done.update(remote_environment=done["remote_environment"],remote_run=done["remote_run"],model=done["model"])
         if done.get("follow_up_of"):
             canonical_done["follow_up_of"]=done["follow_up_of"]
-        record={"run":spec["run"],"stage":spec["stage"],"kind":spec["kind"],"goal_sha256":spec["goal_sha256"],"parents":spec["parents"],"done":canonical_done,"decision":decision,"files":files}
+        record={"run":spec["run"],"stage":spec["stage"],"kind":spec["kind"],"goal_sha256":spec["goal_sha256"],"parents":spec["parents"],"done":canonical_done,"decision":None,"files":files}
         if spec.get("execution_target_sha256"):
             record["execution_target_sha256"] = spec["execution_target_sha256"]
         if remote:
@@ -333,32 +327,29 @@ def freeze(store, spec, work, done):
             if spec.get("design_smoke"):
                 require(proof.get("source_base") == spec["source_base"], "remote smoke used a different base commit")
             record["remote_execution"] = proof
-        if spec.get("workflow_version") == "1.9":
-            record["workflow_sha256"] = spec["workflow_sha256"]
+        if kind in ("plan", "review"):
+            states = {}
             previous = spec["parents"].get("previous_review")
-            if spec["kind"] in ("plan", "review"):
-                states = {}
-                if previous:
-                    source = safe_file(store/"stages"/previous["stage"], "receipt.json").read_bytes()
-                    require(digest(source) == previous["sha256"], "previous review changed")
-                    states = json.loads(source)["blocker_states"]
-                if spec["kind"] == "review":
-                    record["blocker_states"] = review_verdict.blocker_states(handoff, states)
-                elif previous:
-                    if review_verdict.open_ids(states):
-                        review_verdict.author_responses(handoff, states)
-                    else:
-                        require(handoff.get("responses", []) == [], "no open blockers to respond to")
-        if required_evidence is not None:
-            evidence.verify(new/"files",entries,files,spec,handoff,done)
-            record["workflow_version"]=spec["workflow_version"]
-            record["evidence_required"]=sorted(required_evidence)
-            record["evidence"]=entries
-            if "role_sha256" in spec:
-                record["role_sha256"]=hash_format(spec["role_sha256"])
-            for field in ("technical_repair", "measurement_source"):
-                if field in spec:
-                    record[field]=spec[field]
+            if previous:
+                source = safe_file(store/"stages"/previous["stage"], "receipt.json").read_bytes()
+                require(digest(source) == previous["sha256"], "previous review changed")
+                states = json.loads(source)["blocker_states"]
+            if kind == "review":
+                plan = spec["parents"]["plan"]
+                author = read(safe_file(store/"stages"/plan["stage"], "receipt.json"))["done"]["session"]
+                record.update(review_verdict.validate_review_delivery(
+                    handoff, plan["sha256"], states, author, done["session"],
+                ))
+            elif previous:
+                review_verdict.check_author_responses(handoff, states)
+        evidence.verify(new/"files", entries, files, spec, handoff, done)
+        record.update(workflow_version=spec["workflow_version"], workflow_sha256=spec["workflow_sha256"],
+                      evidence_required=sorted(required_evidence), evidence=entries)
+        if "role_sha256" in spec:
+            record["role_sha256"]=hash_format(spec["role_sha256"])
+        for field in ("technical_repair", "measurement_source"):
+            if field in spec:
+                record[field]=spec[field]
         if spec["kind"] not in ("research","metrics","plan","review","baseline","replication"):
             import development
             record.update(development.validate(spec,new/"files",done,store))
@@ -378,6 +369,7 @@ def main():
     init_cmd=sub.add_parser("init")
     init_cmd.add_argument("--run",required=True)
     init_cmd.add_argument("--goal",required=True,type=Path)
+    init_cmd.add_argument("--workflow", type=Path, default=Path(__file__).resolve().parents[1]/"AGENTS.md")
     pre=sub.add_parser("preflight")
     pre.add_argument("--session")
     fr=sub.add_parser("freeze")
@@ -390,7 +382,7 @@ def main():
     args=p.parse_args()
     try:
         if args.command=="init":
-            result=init(args.store,args.run,args.goal)
+            result=init(args.store,args.run,args.goal,args.workflow.read_bytes())
         elif args.command=="preflight":
             result=preflight(args.store,read(args.spec),args.session)
         else:

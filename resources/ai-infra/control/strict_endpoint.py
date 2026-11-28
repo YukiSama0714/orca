@@ -358,6 +358,7 @@ def remote_job(ep, key, stage):
 def approved_outputs(required, manifest):
     allowed = set(required)
     if manifest is not None:
+        allowed.add("evidence.json")
         try:
             items = json.loads(manifest)["items"]
         except (KeyError, TypeError, ValueError):

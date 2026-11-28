@@ -91,6 +91,52 @@ export const developmentDecision = defineFixture({
   }
 })
 
+export const deliveryDecision = defineFixture({
+  width: 720,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          ...baseline,
+          phase: 'G3',
+          gate: {
+            id: 'G3',
+            token: 'fixture-g3',
+            choices: ['deliver', 'revise', 'revise_design', 'archive'],
+            currentCriteria: baseline.gate?.currentCriteria,
+            summary:
+              'Code review approved candidate 70e052d929ef with no findings. All acceptance criteria met.',
+            analysisStageId: 's015-candidate_verification'
+          },
+          stages: [
+            ...baseline.stages,
+            {
+              id: 's015-candidate_verification',
+              role: 'candidate_verification',
+              model: 'gpt-6.2-sol',
+              status: 'sealed',
+              artifacts: ['report.md', 'delivery-summary.md']
+            }
+          ]
+        }}
+        busy={false}
+        onAdvance={() => {}}
+        onDecide={() => {}}
+        onDistillLessons={() => {}}
+      />
+    </div>
+  ),
+  interact: async (frame) => {
+    const select = frame.querySelector('select')
+    if (select) {
+      select.value = 'revise_design'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    await new Promise(requestAnimationFrame)
+    frame.querySelector<HTMLElement>('#infra-amend-criteria')?.click()
+  }
+})
+
 export const parallelCandidateChecks = defineFixture({
   width: 720,
   render: () => (

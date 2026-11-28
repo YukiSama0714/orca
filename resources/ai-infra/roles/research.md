@@ -16,7 +16,7 @@ Orca_plus AI Infra · 基线阶段
 
 ## 交付
 
-report.md 说明出处、候选题和约束，handoff.json 绑定本次派发。纯叙述可以提交空的 evidence.json；引用本阶段正式产生的证据时，登记并实际提交文件。
+report.md 说明出处、候选题和约束，handoff.json 绑定本次派发。引用本阶段正式产生的证据时，登记并实际提交文件。
 
 ## 下游与决定权
 

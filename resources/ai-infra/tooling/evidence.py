@@ -29,10 +29,7 @@ def required_ids(kind):
 
 def contract(spec):
     version = spec.get("workflow_version")
-    if version in (None, "1.7"):
-        need("evidence_required" not in spec, "evidence contract requires workflow_version 1.8 or 1.9")
-        return None
-    need(version in ("1.8", "1.9"), f"unsupported workflow version {version!r}")
+    need(version == "1.9", f"unsupported workflow version {version!r}")
     ids = spec.get("evidence_required")
     need(isinstance(ids, list) and all(isinstance(i, str) and ID.fullmatch(i) for i in ids),
          "missing or invalid coordinator evidence_required")
@@ -44,7 +41,7 @@ def contract(spec):
         elif spec["kind"] == "design_review":
             need("reviewer-smoke" in ids and "smoke-log.json" in spec["files"],
                  "design review smoke evidence omitted from assignment")
-    need(MANIFEST in spec["files"], "assignment must include evidence.json")
+    need(not ids or MANIFEST in spec["files"], "assignment must include evidence.json")
     return set(ids)
 
 def path_name(name):

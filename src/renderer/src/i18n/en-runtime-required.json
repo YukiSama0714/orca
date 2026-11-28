@@ -38,6 +38,7 @@
   },
   "aiInfra": {
     "amendCriteria": "Amend criteria",
+    "alsoAmendCriteria": "Also amend acceptance criteria",
     "amendmentReason": "Reason for amending the criteria",
     "proposedAmendment": "Proposed amendment",
     "distillLessons": "Distill lessons for future runs",
@@ -52,6 +53,7 @@
     "viewAnalysisStage": "Go to analysis stage",
     "triageRecommendation": "Triage recommendation · {{decision}}",
     "viewTriageStage": "Go to triage stage",
+    "viewVerificationStage": "Go to verification stage",
     "phase": {
       "research_codebase": "Codebase research",
       "research_external": "External research",

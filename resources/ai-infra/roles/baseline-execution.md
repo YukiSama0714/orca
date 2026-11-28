@@ -10,7 +10,7 @@ Orca_plus AI Infra · 基线阶段
 
 ## 本轮职责
 
-首次正式任务在新目录照获批方案运行，使用真实 Run、Task 和 Dispatch。保留所有正式数据，区分命令退出和科学结论。需改方案时回交作者与审核者。
+在新目录用获批脚本执行一次 full，使用真实 Run、Task 和 Dispatch。记录实际命令、退出码和工作量。保留所有正式数据，区分命令退出和科学结论。需改方案时回交作者与审核者。
 
 若任务书含 `technical_repair`，取 `inputs/prior-delivery/results.json` 的原始字节，只修拒收单指出的附件或引用。补件的正式测量次数为零，保留原测量身份。
 

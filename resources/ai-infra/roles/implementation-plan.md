@@ -4,6 +4,6 @@
 
 在 `report.md` 说明基线瓶颈、实改的接口和状态、取消与资源不足时的行为、兼容条件、回退方式及测试位置。提交 `verify.py`，用 `ORCA_SOURCE_ROOT` 读取源码。脚本接受 `--facts`、`--mode`、`--out`、`--run`、`--task` 和 `--dispatch`，输出含 `status`、`mode`、`identity` 和观测的 JSON。
 
-任务要求 `author-smoke` 时，在冻结基线上用 `--mode smoke` 检查脚本，记录实际命令、退出码和结论。本机使用 `inputs/checkout.json` 的 `path`，保持 HEAD 和跟踪文件不变。SSH 使用随单 `remote_experiment.py smoke --mode smoke`，保存远端结果与回执。
+任务要求 `author-smoke` 时，在冻结基线上用 `--mode smoke` 检查脚本，记录实际命令、退出码和结论。本机用 `inputs/checkout.json` 的 `path` 设置 `ORCA_SOURCE_ROOT`，选择新输出路径，保持 HEAD 和跟踪文件不变。SSH 使用随单 `remote_experiment.py smoke --mode smoke`，保存远端结果与回执。
 
 修订时阅读 `previous_design_review`，对每个未结 ID 在 `responses` 写 `id` 和 `response`。没有未结阻断时，可省略 `responses` 或填写空数组。若用户将候选退回设计，结合用户决定、上一版候选及随单的审码、验证、评估或僵局分析，更新 `report.md` 和 `verify.py`。按任务书提交，由独立 Astra 审核。

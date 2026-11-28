@@ -1,6 +1,7 @@
 {
   "aiInfra": {
     "amendCriteria": "修訂驗收口徑",
+    "alsoAmendCriteria": "同時修訂驗收口徑",
     "amendmentReason": "修訂驗收口徑的理由",
     "proposedAmendment": "建議的口徑修訂",
     "distillLessons": "為後續執行提煉經驗",
@@ -119,6 +120,7 @@
     "viewAnalysisStage": "跳至基準分析階段",
     "triageRecommendation": "僵局分析建議 · {{decision}}",
     "viewTriageStage": "跳至僵局分析階段",
+    "viewVerificationStage": "跳至候選驗證階段",
     "workdir": "遠端工作目錄",
     "phase": {
       "research_codebase": "原始碼調研",

@@ -1,6 +1,7 @@
 {
   "aiInfra": {
     "amendCriteria": "修订验收口径",
+    "alsoAmendCriteria": "同时修订验收口径",
     "amendmentReason": "修订验收口径的理由",
     "proposedAmendment": "建议的口径修订",
     "distillLessons": "为后续运行提炼经验",
@@ -119,6 +120,7 @@
     "viewAnalysisStage": "跳转到基线分析阶段",
     "triageRecommendation": "僵局分析建议 · {{decision}}",
     "viewTriageStage": "跳转到僵局分析阶段",
+    "viewVerificationStage": "跳转到候选验证阶段",
     "workdir": "远端工作目录",
     "phase": {
       "research_codebase": "源码调研",

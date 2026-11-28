@@ -42,6 +42,7 @@ def stage_context(root, state, row, request, *, material):
     manifest = json.loads(raw_manifest)
     require(preflight["stage"] == manifest["stage"] == stage, "Stage input identity changed")
     files = manifest["files"]
+    remote_mount = None
     native_stage = stage
     native_root = "control"
     prompt = f"control/specs/{stage}.txt"
@@ -58,15 +59,21 @@ def stage_context(root, state, row, request, *, material):
         remote_prompt_sha = remote_mount["prompt.txt"]
     start = json.loads(read_bounded(root, f"{native_root}/native/{native_stage}.start.json"))
     require(start["dispatchId"] == row["dispatchId"], "Stage dispatch changed")
+    pilot = Pilot(root)
+    materials = {"assignment.json": ("assignment.json", manifest["spec_sha256"])}
+    if "workflow.md" not in files:
+        assignment = read_bounded(pilot.work, f"jobs/{stage}/assignment.json")
+        require(digest(assignment) == manifest["spec_sha256"], "Assigned input changed since dispatch")
+        workflow_sha = json.loads(assignment)["workflow_sha256"]
+        require(remote_mount is None or remote_mount.get("AGENTS.md") == workflow_sha,
+                "Remote workflow rules differ from the Run")
+        materials["AGENTS.md"] = ("AGENTS.md", workflow_sha)
+    materials.update({name: ("inputs/" + name, files[name]) for name in sorted(files)})
     if material:
         name = request.get("name")
-        require(isinstance(name, str) and (name == "assignment.json" or name in files),
-                "Input was not assigned to this stage")
-        if name == "assignment.json":
-            path, checksum = name, manifest["spec_sha256"]
-        else:
-            path, checksum = "inputs/" + name, files[name]
-        raw = read_bounded(Pilot(root).work, f"jobs/{stage}/{path}")
+        require(isinstance(name, str) and name in materials, "Input was not assigned to this stage")
+        path, checksum = materials[name]
+        raw = read_bounded(pilot.work, f"jobs/{stage}/{path}")
         require(digest(raw) == checksum, "Assigned input changed since dispatch")
         return {"text": preview_text(raw)}
     intent = json.loads(read_bounded(root, f"{native_root}/native/{native_stage}.intent.json"))
@@ -75,7 +82,7 @@ def stage_context(root, state, row, request, *, material):
             "Assigned prompt changed since dispatch")
     require(remote_prompt_sha is None or remote_prompt_sha == intent["prompt_sha256"],
             "Remote prompt differs from the released assignment")
-    return {"prompt": preview_text(raw_prompt), "materials": ["assignment.json", *sorted(files)]}
+    return {"prompt": preview_text(raw_prompt), "materials": list(materials)}
 
 
 def released_author(root, state, row):

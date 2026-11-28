@@ -13,7 +13,7 @@ BUNDLE = Path(__file__).resolve().parents[2] / "resources/ai-infra"
 sys.path[:0] = [str(BUNDLE / "control"), str(BUNDLE / "tooling")]
 import strict_endpoint as endpoint
 import strict_pair as pair
-from materials import digest, immutable
+from materials import digest, immutable, tree_files
 from native_driver import save
 from stage_context import Pilot, isolated_chat, stage_context
 
@@ -99,7 +99,7 @@ class StrictBoundary(unittest.TestCase):
                     ["report.md"],
                     b'{"items":[{"path":"../peer"},{"path":"sibling"},{"path":"proof/log"}]}',
                 ),
-                {"report.md", "proof/log"},
+                {"report.md", "proof/log", "evidence.json"},
             )
             with self.assertRaisesRegex(ValueError, "digest"):
                 endpoint.unpack({**endpoint.packed(b"own"), "sha256": "0" * 64})
@@ -142,7 +142,8 @@ class StrictBoundary(unittest.TestCase):
                     message=slot,
                     run=config[slot]["runId"],
                 )
-            required = ["report.md", "evidence.json", "handoff.json"]
+            required = ["report.md", "handoff.json"]
+            workflow = b"Frozen workflow rules"
             save(control / "run-meta.json", {"opusProvider": "antigravity"})
             save(
                 control / "input-lock.json",
@@ -193,9 +194,11 @@ class StrictBoundary(unittest.TestCase):
                     else:
                         self.assertEqual(argv[argv.index("--agent") + 1], "antigravity")
                     for filename in required:
-                        (job / "out" / filename).write_text(
-                            "author" if filename != "evidence.json" else '{"items":[]}'
-                        )
+                        (job / "out" / filename).write_text("author")
+                    if slot == "opus":
+                        (job / "out/evidence.json").write_text('{"items":[{"path":"proof/detail.txt"}]}')
+                        (job / "out/proof").mkdir(exist_ok=True)
+                        (job / "out/proof/detail.txt").write_text("observation")
                     (job / "out/unrequested.txt").write_text("ignore")
                     result = dict(taskId=task, dispatchId=dispatch)
                 elif command == "worker-show":
@@ -250,6 +253,7 @@ class StrictBoundary(unittest.TestCase):
                     run="logical-parent",
                     parents={},
                     files=required,
+                    workflow_sha256=digest(workflow),
                 )
                 if repair:
                     spec["technical_repair"] = {"stage": repair}
@@ -263,6 +267,8 @@ class StrictBoundary(unittest.TestCase):
                     immutable(job / "inputs" / name, data)
                 for name in ("record.py", "evidence.py"):
                     immutable(job / name, name.encode())
+                immutable(job / "AGENTS.md", workflow)
+                immutable(job / "CLAUDE.md", b"@AGENTS.md\n")
                 immutable(job / "unexpected.txt", b"do not send")
                 immutable(job / "prompt", ("Work inside " + str(job)).encode())
                 save(
@@ -289,9 +295,10 @@ class StrictBoundary(unittest.TestCase):
                     first,
                 )
                 receipt = pair.collect(root, config, row, job)
-                self.assertEqual(
-                    sorted(f.name for f in (job / "out").iterdir()), sorted(required)
-                )
+                expected = set(required)
+                if slot == "opus":
+                    expected.update(("evidence.json", "proof/detail.txt"))
+                self.assertEqual(set(tree_files(job / "out")), expected)
                 self.assertEqual(receipt["run"], "logical-parent")
                 self.assertEqual(receipt["remote_run"], "run-" + slot)
                 self.assertEqual(receipt["provider"], "antigravity")
@@ -333,9 +340,11 @@ class StrictBoundary(unittest.TestCase):
                 state = {"stages": rows, "publishedPairs": {cohort: digest(publication.read_bytes())}}
                 context = stage_context(root, state, rows[0], {}, material=False)
                 self.assertIn(str(root / "opus" / ".orca-strict"), context["prompt"])
-                self.assertEqual(context["materials"], ["assignment.json", "goal.md", "prior-delivery/report.md"])
+                self.assertEqual(context["materials"], ["assignment.json", "AGENTS.md", "goal.md", "prior-delivery/report.md"])
                 assignment = stage_context(root, state, rows[0], {"name": "assignment.json"}, material=True)
                 self.assertEqual(json.loads(assignment["text"])["technical_repair"], {"stage": original})
+                self.assertEqual(stage_context(root, state, rows[0], {"name": "AGENTS.md"}, material=True),
+                                 {"text": workflow.decode()})
                 self.assertEqual(stage_context(root, state, rows[0], {"name": "goal.md"}, material=True),
                                  {"text": "same neutral objective"})
                 with self.assertRaisesRegex(ValueError, "not assigned"):

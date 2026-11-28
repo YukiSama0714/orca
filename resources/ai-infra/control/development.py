@@ -6,9 +6,13 @@ import subprocess
 from pathlib import Path
 
 import review_verdict
-from admission import require, safe_file, validate_proposed_amendment
+from admission import require, safe_file
+from evidence import MANIFEST
 
-META_REVIEW_PARENTS = ("research", "metrics", "baseline_analysis", "deadlock_triage", "assessment", "supplement")
+META_REVIEW_PARENTS = (
+    "research", "research_codebase", "research_external", "metrics", "baseline_analysis",
+    "deadlock_triage", "assessment", "candidate_verification", "supplement",
+)
 ROLES = {
     "facts": ("gemini", "facts", {}, []),
     "research_codebase": ("sol", "research-codebase", {}, []),
@@ -80,38 +84,6 @@ REQUIRED["implementation"] = ("candidate-patch",)
 REQUIRED["candidate_verification"] = ("verification-log",)
 REVIEWED = {"design_review": "design", "code_review": "candidate"}
 BUSINESS_REVIEWS = {"review": "plan", **REVIEWED}
-INSTRUCTIONS = {
-    "facts": "根据用户目标、已有材料和最近一次答复，按 inputs/role.md 交付共享事实草稿和单独的澄清问题。",
-    "research_codebase": "只读核查本地源码，从真实入口追踪调用者、开关与限制。在 handoff.json 提交 verified_paths 和 bottlenecks。",
-    "research_external": "只读调研外部框架、论文与系统机制，按冻结目标筛选可迁移方向。在 handoff.json 提交 candidate_directions。",
-    "metrics": "区分调研建议与已批准指标，逐项列出阈值、来源、单位、分母和取舍。report.md 必须含 G1 前提审计章节，列出未经证实的前提、混杂因素和能排除它们的检查。",
-    "meta_review": "根据本 Run 的目标、冻结事实、签署决定与封存报告提炼可复用经验。在 handoff.json 写 lessons 和 summary。",
-    "gemini_draft": "仅根据冻结的中性事实与已批目标独立起草。给出假设、备选办法、可证伪预测、取舍与实验。原稿放入 report.md。",
-    "opus_draft": "仅根据冻结的中性事实与已批目标独立起草。给出假设、备选办法、可证伪预测、取舍与实验。原稿放入 report.md。",
-    "design_arbiter": "仅根据获派的两份匿名提议与冻结证据比较取舍。报告明确采纳项，按角色卡填写 handoff.json。",
-    "baseline_analysis": "比较基线与独立复验，按角色卡诊断可重复性并给出 G2 建议。不启动新的测量。",
-    "design": "撰写可实现、可验证的方案，并提供 out/verify.py，由独立方案审核者一起审核。脚本以 ORCA_SOURCE_ROOT 为候选目录，接受与基线一样的 --facts、--mode、--out、--run、--task、--dispatch，写含 status、mode、identity 及实际验证数据的 JSON。若有两份封存草稿，列出采纳和舍弃的提议。对 previous_design_review 中每个未结 ID 在 responses 写 {id,response}。",
-    "implementation": "在指定的独立 checkout 上实施获批方案并创建本地提交。handoff 的 candidate_sha 写完整提交，base_sha 写指定基线，candidate_tree 写 git rev-parse HEAD^{tree}。将 git diff --binary --full-index BASE HEAD 的原字节写到 out/candidate.patch 并登记 candidate-patch。不要修改原始项目。返工按每个未结审码 ID 在 responses 写 {id,response}。",
-    "candidate_verification": "独立验证同一候选的正确性与批准的指标和允许退化，登记 verification-log；handoff 写 candidate_sha 和 verdict，取值 passed、failed、inconclusive；报告区分实测、缺测和噪声。检查独立 checkout 的 HEAD 和源文件。按 inputs/criteria.json 的每个 id 交 criterion_results，包含 id、status（met、missed、inconclusive）、evidence_id（指向 evidence.json）和 observation。",
-    "assessment": "按批准的口径对照基线、代码审核、独立验证以及证据，对功能、指标、代价和剩余不确定性逐项给出结论。",
-    "supplement": "依据 G2 的补证问题和已有测量，补充分析可重复性、退化和取舍。需要新测量或改预算时说明尚缺哪些数据，向用户提交新实验请求。",
-    "deadlock_triage": "对照两轮审核、两版交付和已批准条件，逐项说明分歧、根因和可执行的修订方向。按角色卡填写 deadlock_kind、root_cause、recommended_action 和 summary。",
-}
-for kind, subject in REVIEWED.items():
-    INSTRUCTIONS[kind] = (
-        "逐项独立审核，handoff 写 subject_sha256 为 assignment.parents."
-        + subject
-        + ".sha256。verdict 为 approved 或 changes_requested，findings 为数组，每条包括 id、"
-        "severity(blocker/suggestion)、trigger、consequence、recheck。复审为原问题填写 resolutions "
-        "[{id,status,reason}]，status 为 closed、still_open 或 reopened。"
-    )
-INSTRUCTIONS["code_review"] += (
-    " 另写 candidate_sha 为 inputs/candidate/handoff.json 的完整提交号。"
-)
-for kind in (*REVIEWED, "deadlock_triage", "baseline_analysis"):
-    INSTRUCTIONS[kind] += " 若证据支持修改已批验收口径，可在 handoff.json 写 proposed_amendment（最多 4000 字符）。"
-
-
 def git(path, *args):
     result = subprocess.run(
         ["git", "-C", str(path), *args],
@@ -175,8 +147,8 @@ def validate(spec, work, done, store):
     if kind not in ROLES:
         return {}
     hand = json.loads(safe_file(work, "handoff.json").read_bytes())
-    if kind in (*REVIEWED, "deadlock_triage", "baseline_analysis"):
-        validate_proposed_amendment(hand)
+    if kind in ("deadlock_triage", "baseline_analysis"):
+        review_verdict.validate_proposed_amendment(hand)
     if kind == "research_codebase":
         paths = hand.get("verified_paths")
         require(isinstance(paths, list) and len(paths) <= 100 and all(
@@ -213,8 +185,9 @@ def validate(spec, work, done, store):
         identities = [value.encode() for value in (
             "gemini_draft", "opus_draft", done["task"], done["dispatch"], done["session"]
         )]
-        evidence = json.loads(safe_file(work, "evidence.json").read_bytes())
-        for name in ("report.md", *(item["path"] for item in evidence["items"])):
+        manifest = work / MANIFEST
+        items = json.loads(manifest.read_bytes())["items"] if manifest.is_file() else []
+        for name in ("report.md", *(item["path"] for item in items)):
             content = safe_file(work, name).read_bytes()
             require(not any(value in name.encode() or value in content for value in identities),
                     "draft report and evidence must omit author identity")
@@ -257,6 +230,14 @@ def validate(spec, work, done, store):
                 "analysis requires matching baseline and replication")
         require(done["session"] not in (baseline["done"]["session"], replication["done"]["session"]),
                 "baseline analysis requires an independent session")
+        if "previous_analysis" in refs:
+            previous, _ = parent("previous_analysis")
+            route = "revision_predecessor" if "technical_repair" in spec else "continue_from"
+            require(spec.get(route) == "previous_analysis" and previous["kind"] == kind
+                    and all(previous["parents"].get(key) == refs[key]
+                            for key in ("plan", "baseline", "replication", "metrics"))
+                    and previous["done"]["session"] == done["session"],
+                    "follow-up must keep the same analysis session and measurement inputs")
         require(hand.get("reproducibility") in ("consistent", "noisy", "contradictory"),
                 "invalid baseline reproducibility")
         require(hand.get("recommendation") in ("develop", "replan_baseline", "supplement", "stop"),
@@ -272,35 +253,18 @@ def validate(spec, work, done, store):
         require(not git(repo, "diff", "--no-ext-diff", "--name-only", "HEAD", "--"),
                 "smoke changed tracked base source")
 
+    addition = {}
     if kind in REVIEWED:
         key = REVIEWED[kind]
         submitted, _ = parent(key)
-        require(
-            done["session"] != submitted["done"]["session"],
-            "author cannot review this version",
+        addition = review_verdict.validate_review_delivery(
+            hand, spec["parents"][key]["sha256"], previous_states("previous_" + kind),
+            submitted["done"]["session"], done["session"],
         )
-        require(
-            hand.get("subject_sha256") == spec["parents"][key]["sha256"],
-            "review targets a different version",
-        )
-        states = review_verdict.blocker_states(
-            hand, previous_states("previous_" + kind)
-        )
-        decision = {
-            "subject_sha256": hand["subject_sha256"],
-            "verdict": hand["verdict"],
-        }
-        addition = {"decision": decision, "blocker_states": states}
-    else:
-        addition = {}
     if kind in ("design", "implementation"):
         key = "previous_design_review" if kind == "design" else "previous_code_review"
         if key in spec["parents"]:
-            states = previous_states(key)
-            if review_verdict.open_ids(states):
-                review_verdict.author_responses(hand, states)
-            else:
-                require(hand.get("responses", []) == [], "no open blockers to respond to")
+            review_verdict.check_author_responses(hand, previous_states(key))
     if kind == "deadlock_triage":
         refs = spec["parents"]
         require({"subject", "previous_subject", "review", "previous_review"} <= refs.keys(),

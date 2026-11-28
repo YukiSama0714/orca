@@ -10,5 +10,3 @@
 - `root_cause` 取 `author_incomplete`、`reviewer_overreach`、`upstream_ambiguity`、`design_flaw` 或 `mixed`。
 - `recommended_action` 取 `revise` 或 `stop`。实现阶段也可取 `revise_design`。
 - `summary` 概括阻断与下一步建议，须为非空文本，最多 4000 字符。
-
-将随包证据登记在 `evidence.json`。纯文字分析可用空 `items`。

@@ -2,6 +2,7 @@ import { useAiInfraDecisionLabels } from './use-ai-infra-decision-labels'
 import { workflowLabel } from './ai-infra-label'
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
@@ -22,13 +23,19 @@ export function AiInfraDecisionForm({
   const t = useTranslate()
   const [decision, setDecision] = useState('')
   const [note, setNote] = useState('')
+  const [amendCriteria, setAmendCriteria] = useState(false)
   const [criteria, setCriteria] = useState(gate.currentCriteria ?? '')
   const [repository, setRepository] = useState('')
   const [commit, setCommit] = useState('')
   const [designRoute, setDesignRoute] = useState<AiInfraDecision['designRoute']>()
   const isApproval = gate.id === 'G1' && decision === 'approve'
   const isAmendment = decision === 'amend_criteria'
-  const criteriaRequired = isApproval || isAmendment
+  const canAmendWithRedesign =
+    gate.id === 'G3' &&
+    decision === 'revise_design' &&
+    Boolean(gate.currentCriteria) &&
+    !gate.choices.includes('amend_criteria')
+  const criteriaRequired = isApproval || isAmendment || (canAmendWithRedesign && amendCriteria)
   const isDevelopment = gate.id === 'G2' && decision === 'develop'
   const noteRequired =
     isAmendment ||
@@ -104,7 +111,9 @@ export function AiInfraDecisionForm({
             >
               {isTriage
                 ? t('aiInfra.viewTriageStage', 'Go to triage stage')
-                : t('aiInfra.viewAnalysisStage', 'Go to analysis stage')}
+                : gate.id === 'G3'
+                  ? t('aiInfra.viewVerificationStage', 'Go to verification stage')
+                  : t('aiInfra.viewAnalysisStage', 'Go to analysis stage')}
             </Button>
           )}
         </div>
@@ -118,6 +127,18 @@ export function AiInfraDecisionForm({
           ...gate.choices.map((value) => ({ value, label: choices[value] ?? value }))
         ]}
       />
+      {canAmendWithRedesign && (
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="infra-amend-criteria"
+            checked={amendCriteria}
+            onCheckedChange={(checked) => setAmendCriteria(checked === true)}
+          />
+          <Label htmlFor="infra-amend-criteria">
+            {t('aiInfra.alsoAmendCriteria', 'Also amend acceptance criteria')}
+          </Label>
+        </div>
+      )}
       {criteriaRequired && (
         <div className="space-y-2">
           <Label htmlFor="infra-criteria">

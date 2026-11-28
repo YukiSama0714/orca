@@ -20,8 +20,7 @@ export async function prepareLocalCoordinator(
       [
         {
           id: 'gemini-4-neon',
-          roles:
-            'Shared facts, external research, synthesis, independent design, triage and meta-review'
+          roles: 'Shared facts, research, independent design, triage and meta-review'
         }
       ]
     ],
@@ -30,9 +29,13 @@ export async function prepareLocalCoordinator(
       [
         {
           id: 'gpt-6.2-astra',
-          roles: 'Proposal arbitration, baseline analysis, plan review, code review and assessment'
+          roles:
+            'Scout synthesis and metrics, proposal arbitration, baseline analysis, review and assessment'
         },
-        { id: 'gpt-6.2-sol', roles: 'Codebase research, metrics, implementation and verification' }
+        {
+          id: 'gpt-6.2-sol',
+          roles: 'Codebase research, FCFS metrics, implementation and verification'
+        }
       ]
     ]
   ])

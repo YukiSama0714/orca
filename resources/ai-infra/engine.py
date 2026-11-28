@@ -15,7 +15,7 @@ import uuid
 
 BUNDLE = Path(__file__).resolve().parent
 sys.path[:0] = [str(BUNDLE / "control"), str(BUNDLE / "tooling")]
-from pilot import Pilot, ROLES, encoded, load, require
+from pilot import Pilot, ROLES, encoded, has_capability, load, require
 from native_driver import MODELS, activity_ms, model_route
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import MEASUREMENT_KINDS, safe_file
@@ -43,9 +43,9 @@ def stage_by_id(state, ident):
     return next(s for s in state["stages"] if s["id"] == ident)
 
 
-def enqueue(state, role, parents=None, *, follow=None, repair=None):
+def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
     seq = len(state["stages"]) + 1
-    provider, model = model_route(state, ROLES[role][0])
+    provider, model = model_route(state, route or ROLES[role][0])
     if original := follow or repair:
         stage = stage_by_id(state, original)
         provider, model = stage.get("provider", provider), stage["model"]
@@ -94,7 +94,7 @@ def moving(state, phase):
 
 def start_research(root, state):
     moving(state, "research")
-    if state["template"] == "vllm" and {"research-codebase", "research-external"} <= Pilot(root).lock()["roles"].keys():
+    if state["template"] == "vllm" and has_capability(Pilot(root).lock(), "parallel_research"):
         enqueue(state, "research_codebase")
         enqueue(state, "research_external")
     else:
@@ -106,15 +106,18 @@ def can_distill_lessons(root, state):
         state["status"] in ("completed", "archived", "stopped")
         and not any(row["role"] == "meta_review" and row["status"] in ("ready", "running", "sealed")
                     for row in state["stages"])
-        and "meta-review" in Pilot(root).lock()["roles"]
+        and has_capability(Pilot(root).lock(), "meta_review")
     )
 
 
 def start_meta_review(root, state):
     require(can_distill_lessons(root, state), "this Run is not eligible to distill lessons")
     state["terminalState"] = {key: state[key] for key in ("status", "phase")}
-    links = {role: row["id"] for role in META_REVIEW_PARENTS
-             if (row := latest_optional(state, role))}
+    roles = META_REVIEW_PARENTS
+    if not has_capability(Pilot(root).lock(), "direct_scout_metrics"):
+        roles = tuple(role for role in roles if role not in ("research_codebase", "research_external"))
+    links = {role: row["id"] for role in roles if (row := latest_optional(state, role))
+             and (role != "candidate_verification" or row.get("deliverySummarySha"))}
     moving(state, "meta_review")
     enqueue(state, "meta_review", links)
 
@@ -292,7 +295,8 @@ def create(root, req):
 
 def author_parents(state, kind):
     if kind == "plan":
-        return parents(state, research="research", metrics="metrics")
+        metrics = latest(state, "metrics")
+        return {**metrics["parents"], "metrics": metrics["id"]}
     links = parents(
         state, baseline="baseline", replication="replication", metrics="metrics"
     )
@@ -422,14 +426,16 @@ def return_target(state):
 
 
 def offer_criteria_amendment(root, state, index, *sources):
-    if not state.get("criteria") or "research-codebase" not in Pilot(root).lock()["roles"]:
+    lock = Pilot(root).lock()
+    if not state.get("criteria") or not has_capability(lock, "amend_criteria"):
         return
     current_gate = state["gate"]
-    current_gate["choices"].insert(index, "amend_criteria")
+    if current_gate["id"] != "G3" or not has_capability(lock, "direct_g3_on_clean_pass"):
+        current_gate["choices"].insert(index, "amend_criteria")
     current_gate["currentCriteria"] = "\n".join(row["statement"] for row in state["criteria"])
     for source in sources:
         if not source or any(
-            record["decision"] == "amend_criteria" and source["id"] in record["subjects"]
+            "previousCriteria" in record and source["id"] in record["subjects"]
             for record in state["decisions"]
         ):
             continue
@@ -453,7 +459,7 @@ def return_review(root, state, author_kind, review, **feedback):
         revise(state, author_kind, review, **feedback)
         return
     state["returnTo"] = {"authorKind": author_kind, "reviewId": review["id"]}
-    if "deadlock-triage" not in Pilot(root).lock()["roles"]:
+    if not has_capability(Pilot(root).lock(), "deadlock_triage"):
         open_review_budget(root, state, author_kind, review)
         return
     subject_key = BUSINESS_REVIEWS[role]
@@ -490,7 +496,7 @@ def revise_design(state, review, **feedback):
 
 
 def open_g2(root, state):
-    analyzes = "baseline-analysis" in Pilot(root).lock()["roles"]
+    analyzes = has_capability(Pilot(root).lock(), "baseline_analysis")
     choices = ["develop", "replan_baseline", "supplement", "stop"] if analyzes else ["develop", "supplement", "stop"]
     gate(state, "G2", choices)
     analysis = latest_optional(state, "baseline_analysis") if analyzes else None
@@ -499,6 +505,43 @@ def open_g2(root, state):
         state["gate"].update(summary=hand["summary"], recommendation=hand["recommendation"],
                              analysisStageId=analysis["id"])
     offer_criteria_amendment(root, state, -2, analysis, latest_optional(state, "review"))
+
+
+def open_g3(root, state, review, verdict):
+    choices = ["revise", "revise_design", "archive"]
+    if verdict == "passed":
+        choices.insert(0, "deliver")
+    gate(state, "G3", choices)
+    offer_criteria_amendment(root, state, -1, review)
+
+
+def clean_delivery(root, state, review, verified):
+    if not has_capability(Pilot(root).lock(), "direct_g3_on_clean_pass"):
+        return False
+    reviewed, verification = (sealed_receipt(root, stage) for stage in (review, verified))
+    review_hand = json.loads(sealed_file(root, review, reviewed, "handoff.json"))
+    verified_hand = json.loads(sealed_file(root, verified, verification, "handoff.json"))
+    if verified_hand["verdict"] != "passed" or review_hand.get("findings"):
+        return False
+    candidate = verified_hand["candidate_sha"]
+    require(reviewed["parents"]["candidate"] == verification["parents"]["candidate"]
+            and review_hand["candidate_sha"] == candidate, "candidate changed between reviews")
+    criteria = verified_hand["criterion_results"]
+    summary = f"Code review approved candidate {candidate[:12]} with no findings. All acceptance criteria met."
+    lines = ["# Candidate delivery", "", f"Candidate commit: `{candidate}`", "", summary, ""]
+    for result in criteria:
+        lines.extend([
+            f'- **{result["id"]}** ({result["status"]}): {result["observation"]}',
+            f'  Evidence ID: `{result["evidence_id"]}`',
+        ])
+    content = ("\n".join(lines) + "\n").encode()
+    immutable(root / "comparisons" / (verified["id"] + "-delivery.md"), content)
+    verified["deliverySummarySha"] = digest(content)
+    if "delivery-summary.md" not in verified["artifacts"]:
+        verified["artifacts"].append("delivery-summary.md")
+    open_g3(root, state, review, verified_hand["verdict"])
+    state["gate"].update(summary=summary, analysisStageId=verified["id"])
+    return True
 
 
 def finish_phase(root, state, rows):
@@ -546,7 +589,7 @@ def finish_phase(root, state, rows):
                 for s in drafts
             ],
         }
-        arbitrate = "design-arbiter" in Pilot(root).lock()["roles"]
+        arbitrate = has_capability(Pilot(root).lock(), "design_arbiter")
         path = root / "pairs" / (row["pair"] + ".json")
         if arbitrate or not path.exists() or "blindSlots" in load(path):
             ordered = sorted(drafts, key=lambda s: s["role"])
@@ -586,7 +629,12 @@ def finish_phase(root, state, rows):
         codebase, external = (latest_optional(state, role) for role in ("research_codebase", "research_external"))
         require(codebase and external, "both research scouts must be sealed")
         require(codebase["session"] != external["session"], "research scouts share a session")
-        enqueue(state, "research", {"codebase": codebase["id"], "external": external["id"]})
+        scouts = {"codebase": codebase["id"], "external": external["id"]}
+        if has_capability(Pilot(root).lock(), "direct_scout_metrics"):
+            moving(state, "metrics")
+            enqueue(state, "metrics", scouts, route="astra")
+        else:
+            enqueue(state, "research", scouts)
     elif kind == "research":
         moving(state, "metrics")
         enqueue(state, "metrics", parents(state, research="research"))
@@ -678,7 +726,7 @@ def finish_phase(root, state, rows):
             row["summarySha"] = digest(summary)
             if "baseline-comparison.md" not in row["artifacts"]:
                 row["artifacts"].append("baseline-comparison.md")
-            if "baseline-analysis" in Pilot(root).lock()["roles"]:
+            if has_capability(Pilot(root).lock(), "baseline_analysis"):
                 moving(state, "baseline_analysis")
                 enqueue(state, "baseline_analysis", parents(
                     state, plan="plan", baseline="baseline", replication="replication", metrics="metrics"
@@ -705,7 +753,7 @@ def finish_phase(root, state, rows):
             return_review(root, state, "implementation", review, **verification_feedback(state, review))
         elif not verified:
             start_candidate_verification(state, candidate)
-        else:
+        elif not clean_delivery(root, state, review, verified):
             moving(state, "assessment")
             enqueue(
                 state,
@@ -718,15 +766,10 @@ def finish_phase(root, state, rows):
         open_review_budget(root, state, author_kind, stage_by_id(state, review_id), row)
         state["gate"].update(summary=hand["summary"], recommendation=hand["recommended_action"], triageStageId=row["id"])
     elif kind == "assessment":
-        verified = load(
-            package(root, latest(state, "candidate_verification"))
-            / "files/handoff.json"
-        )
-        choices = ["revise", "revise_design", "archive"]
-        if verified["verdict"] == "passed":
-            choices.insert(0, "deliver")
-        gate(state, "G3", choices)
-        offer_criteria_amendment(root, state, -1, latest(state, "code_review"))
+        review = stage_by_id(state, row["parents"]["code_review"])
+        verified = stage_by_id(state, row["parents"]["verification"])
+        hand = load(package(root, verified) / "files/handoff.json")
+        open_g3(root, state, review, hand["verdict"])
     elif kind == "meta_review":
         hand = json.loads(sealed_file(root, row, sealed_receipt(root, row), "handoff.json"))
         record_lessons(root, state, hand)
@@ -781,13 +824,17 @@ def decide(root, state, req):
         immutable(pilot.control / "fact-confirmation.json", encoded({
             "token": g["token"], "decisionSha256": digest(encoded(d)),
         }))
-    if (g["id"] == "G1" and choice == "approve") or choice == "amend_criteria":
+    amends = choice == "amend_criteria" or (
+        g["id"] == "G3" and choice == "revise_design" and g.get("currentCriteria")
+        and "amend_criteria" not in g["choices"] and req.get("criteria")
+    )
+    if (g["id"] == "G1" and choice == "approve") or amends:
         require(
             isinstance(req.get("criteria"), str) and req["criteria"].strip(),
-            "Provide the full updated criteria" if choice == "amend_criteria"
+            "Provide the full updated criteria" if amends
             else "G1 needs the approved scope, criteria, guardrails and budget",
         )
-        if choice == "amend_criteria":
+        if amends:
             d["previousCriteria"] = state["criteria"]
         d["criteria"] = req["criteria"]
         state["criteria"] = [
@@ -867,21 +914,26 @@ def decide(root, state, req):
         if analysis := latest_optional(state, "baseline_analysis"):
             links["baseline_analysis"] = analysis["id"]
         supplement = latest_optional(state, "supplement")
-        if supplement and supplement["parents"].get("replication") == links["replication"]:
+        if (supplement and not has_capability(Pilot(root).lock(), "baseline_analysis_followup")
+                and supplement["parents"].get("replication") == links["replication"]):
             links["supplement"] = supplement["id"]
         moving(state, "plan")
         enqueue(state, "plan", links, follow=links["previous_plan"])
     elif g["id"] == "G2" and choice == "amend_criteria":
         open_g2(root, state)
     elif choice == "supplement":
-        moving(state, "supplement")
-        enqueue(
-            state,
-            "supplement",
-            parents(
-                state, baseline="baseline", replication="replication", metrics="metrics"
-            ),
-        )
+        links = parents(state, baseline="baseline", replication="replication", metrics="metrics")
+        analysis = latest_optional(state, "baseline_analysis")
+        if analysis and has_capability(Pilot(root).lock(), "baseline_analysis_followup"):
+            moving(state, "baseline_analysis")
+            analysis_id = analysis["id"]
+            revision = enqueue(state, "baseline_analysis", {
+                **links, **parents(state, plan="plan"), "previous_analysis": analysis_id,
+            }, follow=analysis_id)
+            revision["replyToken"] = g["token"]
+        else:
+            moving(state, "supplement")
+            enqueue(state, "supplement", links)
     elif g["id"] == "review_budget":
         if "technicalReturn" in state:
             failed = state.pop("technicalReturn")
@@ -898,14 +950,14 @@ def decide(root, state, req):
                 if kind == "implementation":
                     feedback.update(verification_feedback(state, review))
                 revise(state, kind, review, **feedback)
-    elif choice in ("revise_design", "amend_criteria"):
-        revise_design(state, latest(state, "code_review"), assessment=latest(state, "assessment")["id"])
-    elif choice == "revise":
-        revise(
-            state, "implementation", latest(state, "code_review"),
-            assessment=latest(state, "assessment")["id"],
-            previous_verification=latest(state, "candidate_verification")["id"],
-        )
+    elif g["id"] == "G3":
+        review = latest(state, "code_review")
+        assessment = candidate_receipt(state, "assessment", review["parents"]["candidate"])
+        feedback = {"assessment": assessment["id"]} if assessment else {}
+        if choice in ("revise_design", "amend_criteria"):
+            revise_design(state, review, **feedback)
+        elif choice == "revise":
+            revise(state, "implementation", review, **verification_feedback(state, review), **feedback)
     immutable(receipt_path, encoded(d))
 
 
@@ -926,7 +978,8 @@ def neutral_source_packet(root, state):
             break
         listing.extend(line)
     candidates = set()
-    for role in ("research", "research_codebase", "plan", "baseline", "replication"):
+    research = "research" if latest_optional(state, "research") else "metrics"
+    for role in (research, "research_codebase", "plan", "baseline", "replication"):
         if row := latest_optional(state, role):
             report = sealed_file(root, row, sealed_receipt(root, row), "report.md").decode("utf-8")
             for quoted, token in re.findall(r"[`<]([^`<>\n]+)[`>]|([\w./+@%~:#\\-]+)", report):
@@ -963,7 +1016,8 @@ def prepare_task(root, p, state, row):
     inputs = {}
     fix = ""
     blind_proposals = None
-    design_smoke = role in ("design", "design_review") and "baseline-analysis" in p.lock()["roles"]
+    lock = p.lock()
+    design_smoke = role in ("design", "design_review") and has_capability(lock, "design_smoke")
     # Only signed user decisions reach both independent authors, without prior authors' recommendations.
     if state.get("criteria"):
         inputs["criteria.json"] = encoded(state["criteria"])
@@ -987,17 +1041,15 @@ def prepare_task(root, p, state, row):
     if role == "facts":
         if lessons := prior_lessons(root, p, state, row):
             inputs["prior-lessons.md"] = lessons
-            fix += (" Treat inputs/prior-lessons.md as unconfirmed clues from earlier Runs."
-                    " Include only relevant constraints in the draft brief for user confirmation.")
         initial = load(root / "origin/request.json").get("facts")
         if initial:
             inputs["user-notes.md"] = initial.encode()
-        if row.get("replyToken"):
-            token = row["replyToken"]
-            decision = next(r for r in state["decisions"] if r["token"] == token)
-            require(load(root / "decisions" / (token + ".json")) == decision,
-                    "the user's clarification differs from its decision record")
-            inputs["user-reply.md"] = decision["note"].encode()
+    if row.get("replyToken"):
+        token = row["replyToken"]
+        decision = next(r for r in state["decisions"] if r["token"] == token)
+        require(load(root / "decisions" / (token + ".json")) == decision,
+                "the user's reply differs from its decision record")
+        inputs["user-reply.md"] = decision["note"].encode()
     if row.get("pair"):
         if state["phase"] == "design":
             for role_name in ("baseline", "replication"):
@@ -1009,7 +1061,7 @@ def prepare_task(root, p, state, row):
                 inputs.update(neutral_source_packet(root, state))
         identity = {
             k: digest(v)
-            for k, v in {**p.initial_inputs(p.lock(), role), **inputs}.items()
+            for k, v in {**p.initial_inputs(lock, role), **inputs}.items()
             if k != "role.md"
         }
         row["packetSha"] = digest(encoded(identity))
@@ -1033,7 +1085,6 @@ def prepare_task(root, p, state, row):
         inputs["arbiter-unblinding.json"] = encoded({
             slot: draft["id"] for slot, draft in blind_slots(root, state, arbiter["arbiterPair"]).items()
         })
-        fix += " Follow the adoption decision in inputs/arbiter/report.md using inputs/arbiter-unblinding.json."
     if role == "baseline_analysis":
         replication = stage_by_id(state, row["parents"]["replication"])
         for name, ext, sha in (("baseline-comparison.md", ".md", "summarySha"),
@@ -1043,23 +1094,13 @@ def prepare_task(root, p, state, row):
             raw = safe_file(root / "comparisons", replication["id"] + ext).read_bytes()
             require(digest(raw) == replication[sha], "baseline comparison changed")
             inputs[name] = raw
-    if role == "plan" and "baseline" in row["parents"]:
-        fix += (" Read the G2 replan_baseline note in inputs/decisions.json, the previous baseline and replication results,"
-                " and the baseline analysis if supplied. Revise report.md and bench.py using that feedback.")
     if state["template"] == "fcfs" and role == "plan" and "previous_plan" not in row["parents"]:
         inputs["reuse/bench.py"] = (BUNDLE / "experiments/fcfs/bench.py").read_bytes()
-        fix += " Use the supplied FCFS template as a starting point; verify it against the approved contract and smoke it again."
-    if role == "design" and "previous_candidate" in row["parents"]:
-        fix += (" Read the user's decision note in inputs/decisions.json, previous_candidate and any supplied "
-                "assessment, triage and previous_verification. Revise both report.md and verify.py.")
-    if design_smoke and not p.lock().get("execution_target_sha256"):
+    if design_smoke and not lock.get("execution_target_sha256"):
         source = state["source"]
         repo = physical_subdir(p.work, "checkouts") / row["id"]
         checkout(repo, Path(source["repository"]), source["commit"])
         inputs["checkout.json"] = encoded({"path": str(repo), "base": source["commit"]})
-        script = "out/verify.py" if role == "design" else "inputs/design/verify.py"
-        fix += (f" Run {script} --mode smoke with ORCA_SOURCE_ROOT set to the path in inputs/checkout.json."
-                " Use a fresh output path and keep the checkout at the frozen base with tracked files unchanged.")
     if role in ("implementation", "code_review", "candidate_verification"):
         source = state["source"]
         if role == "implementation":
@@ -1084,37 +1125,9 @@ def prepare_task(root, p, state, row):
                 "review checkout differs from candidate",
             )
         inputs["checkout.json"] = encoded({"path": str(repo), "base": source["commit"]})
-        fix += (
-            " The dedicated Git checkout and approved base are in inputs/checkout.json."
-        )
     if role in ("research", "research_codebase", "design", "plan"):
         workspace = state["source"]["repository"] if role == "design" else state["workspace"]
-        fix += (
-            " Source project, for authorized source inspection: "
-            + workspace
-            + "."
-        )
-    if role in (
-        "research",
-        "research_codebase",
-        "research_external",
-        "meta_review",
-        "metrics",
-        "gemini_draft",
-        "opus_draft",
-        "design_arbiter",
-        "baseline_analysis",
-        "assessment",
-        "supplement",
-        "deadlock_triage",
-    ) or (role in ("design", "design_review") and not design_smoke):
-        fix += " These stages produce text and frozen attachments, independently of any subsequent measurement."
-    if row.get("pair"):
-        if not row.get("repair"):
-            fix += " This is a new independent first draft. Only use the neutral materials explicitly provided."
-        fix += " Keep model, provider, and task identities out of your report and evidence."
-    if role == "candidate_verification" and p.lock().get("execution_target_sha256"):
-        fix += " Run the approved experiment on the SSH candidate using the provided remote helper, attach the immutable remote result and receipt."
+        fix = "Source project for authorized inspection: " + workspace
     if row.get("strict"):
         routing = {
             k: row[k]
@@ -1322,6 +1335,10 @@ def artifact(root, state, req):
     if row.get("summarySha") and name == "baseline-comparison.md":
         content = safe_file(root / "comparisons", row["id"] + ".md").read_bytes()
         require(digest(content) == row["summarySha"], "comparison changed")
+        return {"text": content.decode()}
+    if row.get("deliverySummarySha") and name == "delivery-summary.md":
+        content = safe_file(root / "comparisons", row["id"] + "-delivery.md").read_bytes()
+        require(digest(content) == row["deliverySummarySha"], "delivery summary changed")
         return {"text": content.decode()}
     folder = package(root, row)
     manifest = safe_file(folder, "receipt.json").read_bytes()

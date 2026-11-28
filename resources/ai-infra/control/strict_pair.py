@@ -309,6 +309,13 @@ def dispatch(root, config, row, spec_path, prompt_path, job_directory):
     require(
         str(job_directory) in prompt, "native prompt lacks a pinned author directory"
     )
+    if "workflow.md" in inputs:
+        prompt = prompt.replace("读取 AGENTS.md、", "读取 inputs/workflow.md、")
+    else:
+        workflow = safe_file(job_directory, "AGENTS.md").read_bytes()
+        require(digest(workflow) == author.spec["workflow_sha256"], "draft workflow rules differ from freeze")
+        files["AGENTS.md"] = packed(workflow)
+        files["CLAUDE.md"] = packed(safe_file(job_directory, "CLAUDE.md").read_bytes())
     prompt = prompt.replace(str(job_directory), str(author.job)).replace(
         "Placement: local Orca workspace.", "Placement: private native Orca workspace."
     )

@@ -18,7 +18,7 @@ import plan_head
 import remote_experiment
 import strict_pair
 from native_driver import NativeDriver, model_route, save
-from pilot import Pilot
+from pilot import Pilot, has_capability
 from materials import digest, tree_files
 
 VERIFY_SMOKE = (
@@ -240,16 +240,17 @@ class Recorder:
                 proof["source_base"] = assignment["source_base"]
             write(proof_name, remote_experiment.receipt_bytes(proof))
         write("handoff.json", hand)
-        write(
-            "evidence.json",
-            {
-                "version": 1,
-                "items": [
-                    {"id": k, "path": v, "sha256": digest((out / v).read_bytes())}
-                    for k, v in files.items()
-                ],
-            },
-        )
+        if files or "evidence.json" in assignment["files"]:
+            write(
+                "evidence.json",
+                {
+                    "version": 1,
+                    "items": [
+                        {"id": k, "path": v, "sha256": digest((out / v).read_bytes())}
+                        for k, v in files.items()
+                    ],
+                },
+            )
         report = (draft or ("Proposal" if kind in ("gemini_draft", "opus_draft") else "Stage " + kind)) + "\n" + "\n".join(
             f'[{k}]({v} "evidence:{k}")' for k, v in files.items()
         )
@@ -299,6 +300,10 @@ class FullWorkflow(unittest.TestCase):
                 ctx = engine.operate(root, "context", req)
                 self.assertIn("inputs/role.md", ctx["prompt"])
                 self.assertIn("user-notes.md", ctx["materials"])
+                self.assertIn("AGENTS.md", ctx["materials"])
+                self.assertNotIn("workflow.md", ctx["materials"])
+                self.assertEqual(engine.operate(root, "context-material", {**req, "name": "AGENTS.md"})["text"],
+                                 (BUNDLE / "AGENTS.md").read_text())
                 assignment = engine.operate(root, "context-material", {**req, "name": "assignment.json"})
                 self.assertEqual(json.loads(assignment["text"])["stage"], first["id"])
                 req["name"] = "user-notes.md"
@@ -423,6 +428,8 @@ class FullWorkflow(unittest.TestCase):
                 for _ in ("research", "metrics"):
                     state = engine.operate(root, "advance", {})
                     self.assertEqual(state["stages"][-1]["role"], _)
+                    if _ == "metrics":
+                        self.assertEqual(state["stages"][-1]["model"], "gpt-6.2-sol")
                     native.finish(pilot, state["stages"][-1])
                     state = engine.operate(root, "advance", {})
                 engine.operate(
@@ -639,14 +646,9 @@ class FullWorkflow(unittest.TestCase):
                 self.assertEqual(
                     sum(r["role"] == "implementation" for r in s["stages"]), 2
                 )
-                r = next(r for r in s["stages"] if r["role"] == "assessment")
-                self.assertIn(
-                    "assessment",
-                    engine.operate(
-                        root, "artifact", {"stageId": r["id"], "name": "report.md"}
-                    )["text"],
-                )
-                self.assertEqual(len(s["stages"]), 29)
+                verified = [r for r in s["stages"] if r["role"] == "candidate_verification"][-1]
+                self.assertIn("delivery-summary.md", verified["artifacts"])
+                self.assertEqual(len(s["stages"]), 27)
 
 
 class CandidateWorkflow(unittest.TestCase):
@@ -666,13 +668,22 @@ class CandidateWorkflow(unittest.TestCase):
         transport.start()
         self.addCleanup(transport.stop)
 
-    def initialize(self, **extra):
+    def initialize(self, *, legacy=False, **extra):
         self.run = engine.operate(self.root, "create", {
             "id": "infra-check", "workspaceId": "folder-x", "workspace": str(self.workspace),
             "goal": "Exercise candidate checks", "runId": "run_fixture", "terminal": "terminal_fixture",
             **extra,
         })
         self.pilot = Pilot(self.root)
+        if legacy:
+            path = self.pilot.control / "input-lock.json"
+            lock = engine.load(path)
+            del lock["capabilities"]
+            path.write_bytes(engine.encoded(lock))
+            initialized = self.pilot.control / "initialized.json"
+            initialized.write_bytes(engine.encoded({
+                **engine.load(initialized), "input_lock_sha256": digest(path.read_bytes()),
+            }))
 
     def advance(self):
         self.run = engine.operate(self.root, "advance", {})
@@ -735,26 +746,117 @@ class CandidateWorkflow(unittest.TestCase):
         if self.run["stages"][-1]["role"] == "research_external":
             self.seal("research_codebase", draft=codebase_report)
             self.seal("research_external")
-        self.seal("research", draft=research)
-        self.seal("metrics")
+        if self.run["stages"][-1]["role"] == "research":
+            self.seal("research", draft=research)
+            research = None
+        self.seal("metrics", draft=research)
         self.decide("approve", criteria="Preserve cancellation semantics")
 
     def measure(self, **analysis_fields):
         self.seal("baseline")
         self.seal("replication")
-        if "baseline-analysis" in self.pilot.lock()["roles"]:
+        if has_capability(self.pilot.lock(), "baseline_analysis"):
             self.seal("baseline_analysis", fields=analysis_fields)
 
     def develop(self):
         self.seal("plan")
         self.seal("review")
         self.measure()
-        self.decide("supplement", note="Compare the measured cohorts")
-        self.assertEqual(self.stage("supplement")["model"], "gpt-6.2-astra")
-        self.seal("supplement")
         self.decide("develop")
 
-    def test_research_synthesis_binds_two_independently_sealed_scouts(self):
+    def test_single_workflow_copy_and_optional_manifest_preserve_admission(self):
+        self.initialize()
+        lock = self.pilot.lock()
+        self.assertEqual(lock["capabilities"], [
+            "amend_criteria", "baseline_analysis", "baseline_analysis_followup", "deadlock_triage",
+            "design_arbiter", "design_smoke", "direct_g3_on_clean_pass", "direct_scout_metrics",
+            "meta_review", "optional_text_evidence", "parallel_research", "single_workflow_copy",
+        ])
+        self.assertFalse((BUNDLE / "roles/coordinator.md").exists())
+        facts = self.start("facts")
+        job = self.job(facts)
+        rules = (job / "AGENTS.md").read_bytes()
+        self.assertEqual(digest(rules), lock["workflow_sha256"])
+        self.assertFalse((job / "inputs/workflow.md").exists())
+        self.native.finish(self.pilot, facts)
+        self.assertNotIn("evidence.json", self.assignment(facts)["files"])
+        self.assertFalse((job / "out/evidence.json").exists())
+        (job / "AGENTS.md").write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "worker workflow rules changed"):
+            self.pilot.settle(facts["id"])
+        (job / "AGENTS.md").write_bytes(rules)
+
+        spec = self.assignment(facts)
+        done = {**self.native.status(facts["id"]), "completed": True, "message_id": "fixture"}
+        self.native.finish(self.pilot, facts, draft='[Dangling](proof/absent.txt "evidence:absent")')
+        with self.assertRaisesRegex(ValueError, "undelivered file"):
+            admission.freeze(self.pilot.store, spec, job / "out", done)
+        self.native.finish(self.pilot, facts, attachment=b"observation")
+        (job / "out/proof/observation.txt").write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "wrong frozen bytes"):
+            admission.freeze(self.pilot.store, spec, job / "out", done)
+        self.native.finish(self.pilot, facts, attachment=b"observation")
+        self.advance()
+        self.assertIn("evidence.json", self.stage("facts")["artifacts"])
+
+        self.decide("clarify", note="Use the current queue.")
+        initial = self.seal("facts")
+        record = engine.load(self.pilot.store / "stages" / initial["id"] / "receipt.json")
+        self.assertEqual(record["evidence"], {})
+        self.assertNotIn("evidence.json", record["files"])
+        self.decide("confirm")
+        self.seal("research_codebase")
+        self.seal("research_external")
+        self.seal("metrics")
+        self.decide("approve", criteria="Preserve cancellation semantics")
+        plan = self.start("plan")
+        self.native.finish(self.pilot, plan)
+        (self.job(plan) / "out/evidence.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing regular artifact: evidence.json"):
+            self.pilot.settle(plan["id"])
+
+    def test_legacy_caps_preserve_frozen_mounts_routes_and_g3_choices(self):
+        self.initialize(legacy=True)
+        lock = self.pilot.lock()
+        self.assertNotIn("capabilities", lock)
+        for enabled in ("parallel_research", "baseline_analysis", "design_smoke", "amend_criteria",
+                        "deadlock_triage", "meta_review", "design_arbiter"):
+            self.assertTrue(has_capability(lock, enabled))
+        for disabled in ("direct_scout_metrics", "optional_text_evidence", "direct_g3_on_clean_pass",
+                         "baseline_analysis_followup", "single_workflow_copy"):
+            self.assertFalse(has_capability(lock, disabled))
+        facts = self.start("facts")
+        job = self.job(facts)
+        legacy_mount = job / "inputs/workflow.md"
+        rules = legacy_mount.read_bytes()
+        self.assertEqual(digest(rules), lock["workflow_sha256"])
+        self.assertIn("evidence.json", self.assignment(facts)["files"])
+        self.native.finish(self.pilot, facts)
+        legacy_mount.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "frozen material changed"):
+            self.pilot.settle(facts["id"])
+        legacy_mount.write_bytes(rules)
+        self.approve_topic()
+        metrics = self.stage("metrics")
+        self.assertEqual(metrics["model"], "gpt-6.2-sol")
+        self.assert_parent(metrics, "research", self.stage("research"))
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        self.decide("supplement", note="Recheck comparability.")
+        self.seal("supplement")
+        self.decide("develop")
+        self.seal("design")
+        self.seal("design_review")
+        self.seal("implementation")
+        self.seal("code_review")
+        self.seal("candidate_verification")
+        assessment = self.seal("assessment")
+        self.assertIn("amend_criteria", self.run["gate"]["choices"])
+        self.decide("amend_criteria", note="Clarify the threshold", criteria="Preserve exact queue order")
+        self.assert_parent(self.start("design"), "assessment", assessment)
+
+    def test_direct_metrics_binds_two_independently_sealed_scouts(self):
         (self.root / "origin/facts").mkdir(parents=True)
         frozen_brief = "CPU only"
         (self.root / "origin/facts/BRIEF.md").write_text(frozen_brief)
@@ -768,7 +870,7 @@ class CandidateWorkflow(unittest.TestCase):
             self.assertEqual(tree_files(self.job(row) / "inputs")["facts/BRIEF.md"], frozen_brief.encode())
             self.assertEqual(self.assignment(row)["parents"], {})
         self.assertNotEqual(codebase["session"], external["session"])
-        hint = "Source project, for authorized source inspection: " + str(self.workspace) + "."
+        hint = "Source project for authorized inspection: " + str(self.workspace)
         self.assertIn(hint, (self.pilot.control / "specs" / (codebase["id"] + ".txt")).read_text())
         self.assertNotIn(hint, (self.pilot.control / "specs" / (external["id"] + ".txt")).read_text())
         for row, fields, error in (
@@ -787,7 +889,9 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertEqual(self.stage("research_codebase")["status"], "running")
         self.assertFalse(any(row["role"] == "research" for row in self.run["stages"]))
         self.seal("research_codebase", draft="Grounded evidence")
-        synthesis = self.start("research")
+        synthesis = self.start("metrics")
+        self.assertEqual(synthesis["model"], "gpt-6.2-astra")
+        self.assertFalse(any(row["role"] == "research" for row in self.run["stages"]))
         self.assert_parent(synthesis, "codebase", codebase)
         self.assert_parent(synthesis, "external", external)
         spec = self.assignment(synthesis)
@@ -798,6 +902,12 @@ class CandidateWorkflow(unittest.TestCase):
         inputs = tree_files(self.job(synthesis) / "inputs")
         self.assertEqual(inputs["codebase/report.md"], b"Grounded evidence")
         self.assertEqual(inputs["external/report.md"], b"External evidence")
+        self.seal("metrics")
+        self.decide("approve", criteria="Preserve request order")
+        plan = self.start("plan")
+        for alias, parent in (("codebase", codebase), ("external", external), ("metrics", synthesis)):
+            self.assert_parent(plan, alias, parent)
+        self.assertNotIn("research", self.assignment(plan)["parents"])
 
     def test_watchdog_observes_the_same_dispatch_until_it_progresses(self):
         self.initialize()
@@ -915,7 +1025,7 @@ class CandidateWorkflow(unittest.TestCase):
         lesson = b"Confirm the arrival rate before measuring."
         self.assertIn(lesson, inputs["prior-lessons.md"])
         self.approve_topic()
-        for role in ("research_codebase", "research_external", "research",
+        for role in ("research_codebase", "research_external", "metrics",
                      "gemini_draft", "opus_draft"):
             row = self.stage(role)
             if row["status"] == "ready":
@@ -942,7 +1052,7 @@ class CandidateWorkflow(unittest.TestCase):
         self.approve_topic()
         self.develop()
         for role in ("design", "design_review", "implementation", "code_review",
-                     "candidate_verification", "assessment"):
+                     "candidate_verification"):
             self.seal(role)
         self.decide("deliver")
         self.run = engine.operate(self.root, "meta-review", {})
@@ -988,12 +1098,36 @@ class CandidateWorkflow(unittest.TestCase):
             self.assert_parent(approved_review, "candidate", revision)
             self.assert_parent(verified, "candidate", revision)
             self.assertEqual(sum("candidate_verification" in key for key in self.native.dispatched), 1)
-            self.seal("assessment")
-            self.assertEqual(self.run["gate"]["id"], "G3")
+            gate = self.run["gate"]
+            self.assertEqual(gate["id"], "G3")
+            self.assertEqual(gate["choices"], ["deliver", "revise", "revise_design", "archive"])
+            self.assertEqual(gate["analysisStageId"], verified["id"])
+            self.assertFalse(any(row["role"] == "assessment" for row in self.run["stages"]))
+            handoff = engine.load(self.job(verified) / "out/handoff.json")
+            candidate = handoff["candidate_sha"]
+            request = {"stageId": verified["id"], "name": "delivery-summary.md"}
+            delivery = engine.operate(self.root, "artifact", request)["text"]
+            self.assertIn(candidate, delivery)
+            self.assertIn("G1-01", delivery)
+            self.assertIn("met", delivery)
+            self.assertIn("fixture record", delivery)
+            self.assertIn("verification-log", delivery)
+            state = self.state()
+            stage = engine.stage_by_id(state, verified["id"])
+            engine.finish_phase(self.root, state, [stage])
+            self.assertEqual(stage["artifacts"].count("delivery-summary.md"), 1)
+            self.assertEqual(stage["deliverySummarySha"], digest(delivery.encode()))
+            report = self.root / "comparisons" / (verified["id"] + "-delivery.md")
+            report.write_text("tampered")
+            with self.assertRaisesRegex(ValueError, "delivery summary changed"):
+                engine.operate(self.root, "artifact", request)
+            report.write_text(delivery)
             self.decide("archive")
             meta_review = self.distill("archived", "archive")
-            self.assert_parent(meta_review, "assessment", self.stage("assessment"))
+            self.assert_parent(meta_review, "research_codebase", self.stage("research_codebase"))
+            self.assert_parent(meta_review, "research_external", self.stage("research_external"))
             self.assert_parent(meta_review, "baseline_analysis", self.stage("baseline_analysis"))
+            self.assert_parent(meta_review, "candidate_verification", verified)
 
     def test_g3_feedback_and_redesign_restart_from_the_base(self):
         self.initialize()
@@ -1012,7 +1146,7 @@ class CandidateWorkflow(unittest.TestCase):
         verified = self.seal("candidate_verification", verification="failed")
         assessment = self.seal("assessment")
         self.assertEqual(assessment["model"], "gpt-6.2-astra")
-        self.assertEqual(self.run["gate"]["choices"], ["revise", "revise_design", "amend_criteria", "archive"])
+        self.assertEqual(self.run["gate"]["choices"], ["revise", "revise_design", "archive"])
         with self.assertRaisesRegex(ValueError, "specify the requested changes"):
             self.decide("revise_design", note="   ")
         self.decide("revise", note="Address the failing cancellation check")
@@ -1037,16 +1171,19 @@ class CandidateWorkflow(unittest.TestCase):
         self.seal("implementation")
         review = self.seal("code_review", fields={"proposed_amendment": "Cover each cancellation cohort."})
         verified = self.seal("candidate_verification")
-        assessment = self.seal("assessment")
-        self.assertEqual(self.run["gate"]["choices"], ["deliver", "revise", "revise_design", "amend_criteria", "archive"])
-        self.assertEqual(self.run["gate"]["proposedAmendment"], "Cover each cancellation cohort.")
-        self.decide("amend_criteria", note="Cover a gap in the cancellation design",
+        gate = self.run["gate"]
+        self.assertEqual(gate["choices"], ["deliver", "revise", "revise_design", "archive"])
+        self.assertEqual(gate["proposedAmendment"], "Cover each cancellation cohort.")
+        self.decide("revise_design", note="Cover a gap in the cancellation design",
                     criteria="Preserve cancellation semantics\nCover each cancellation cohort")
+        decision = engine.load(self.root / "decisions" / (gate["token"] + ".json"))
+        self.assertEqual(decision["previousCriteria"], [{"id": "G1-01", "statement": "Preserve cancellation semantics"}])
+        self.assertEqual(decision["criteria"], "Preserve cancellation semantics\nCover each cancellation cohort")
         revised_design = self.start("design")
         self.assertEqual(self.assignment(revised_design)["criteria_ids"], ["G1-01", "G1-02"])
+        self.assertNotIn("assessment", self.assignment(revised_design)["parents"])
         for alias, parent in {"previous_design": design, "previous_candidate": revision,
-                              "previous_code_review": review, "previous_verification": verified,
-                              "assessment": assessment}.items():
+                              "previous_code_review": review, "previous_verification": verified}.items():
             self.assert_parent(revised_design, alias, parent)
         self.assertEqual(revised_design["session"], design["session"])
         self.seal("design")
@@ -1065,9 +1202,14 @@ class CandidateWorkflow(unittest.TestCase):
         engine.checkout(clone, repo, candidate)
         self.assertEqual((clone / "item.py").read_text(), revision["id"])
         self.seal("implementation")
-        self.seal("code_review")
-        self.seal("candidate_verification")
-        self.seal("assessment")
+        self.seal("code_review", fields={"findings": [{
+            "id": "S1", "severity": "suggestion", "trigger": "Long queues",
+            "consequence": "Diagnostics omit queue length", "recheck": "Inspect the log",
+        }]})
+        verified = self.seal("candidate_verification")
+        assessment = self.seal("assessment")
+        self.assert_parent(assessment, "verification", verified)
+        self.assertNotIn("delivery-summary.md", self.stage("candidate_verification")["artifacts"])
         self.decide("deliver")
         self.assertEqual(self.run["status"], "completed")
         self.distill("completed", "deliver")
@@ -1144,7 +1286,7 @@ class CandidateWorkflow(unittest.TestCase):
     def test_legacy_locked_roles_fall_back_to_review_budget(self):
         with patch.dict(engine.ROLES):
             del engine.ROLES["deadlock_triage"]
-            self.initialize()
+            self.initialize(legacy=True)
         self.approve_topic()
         for _ in range(2):
             self.seal("plan")
@@ -1253,6 +1395,8 @@ class CandidateWorkflow(unittest.TestCase):
         self.seal("gemini_draft")
         self.seal("opus_draft")
         arbiter = self.seal("design_arbiter")
+        for alias in ("codebase", "external"):
+            self.assert_parent(arbiter, alias, self.stage("research_" + alias))
         first = self.start("plan")
         self.assert_parent(first, "arbiter", arbiter)
         self.assertTrue((self.job(first) / "inputs/arbiter-unblinding.json").is_file())
@@ -1283,18 +1427,30 @@ class CandidateWorkflow(unittest.TestCase):
                                   "recommendation": "replan_baseline", "analysisStageId": analysis["id"]})
         self.assertEqual(self.run["gate"]["choices"], ["develop", "replan_baseline", "amend_criteria", "supplement", "stop"])
         self.decide("supplement", note="Compare the longest cohort")
-        supplement = self.seal("supplement")
-        self.assertEqual({k: self.run["gate"][k] for k in advice}, advice)
+        followup = self.start("baseline_analysis")
+        self.assert_parent(followup, "previous_analysis", analysis)
+        self.assertEqual(self.assignment(followup)["continue_from"], "previous_analysis")
+        self.assertEqual(followup["session"], analysis["session"])
+        self.assertEqual(followup["model"], analysis["model"])
+        self.assertEqual((self.job(followup) / "inputs/user-reply.md").read_text(), "Compare the longest cohort")
+        self.assertEqual((self.job(followup) / "inputs/previous_analysis/report.md").read_bytes(),
+                         (self.job(analysis) / "out/report.md").read_bytes())
+        self.seal("baseline_analysis", fields={"summary": "The longest cohort should be checked at fixed load.",
+                                               "recommendation": "develop"})
+        self.assertEqual({k: self.run["gate"][k] for k in advice},
+                         {"summary": "The longest cohort should be checked at fixed load.",
+                          "recommendation": "develop", "analysisStageId": followup["id"]})
         with self.assertRaisesRegex(ValueError, "specify the requested changes"):
             self.decide("replan_baseline", note="   ")
         self.decide("replan_baseline", note="Fix the arrival rate")
         revised = self.start("plan")
         for alias, parent in (("previous_plan", first), ("previous_review", review),
                               ("baseline", baseline), ("replication", replication),
-                              ("baseline_analysis", analysis), ("supplement", supplement)):
+                              ("baseline_analysis", followup)):
             self.assert_parent(revised, alias, parent)
         spec = self.assignment(revised)
         self.assertEqual(spec["continue_from"], "previous_plan")
+        self.assertNotIn("supplement", spec["parents"])
         missing_replication = {**spec, "parents": {k: v for k, v in spec["parents"].items() if k != "replication"}}
         with self.assertRaisesRegex(ValueError, "approved plan revision requires baseline and replication"):
             admission.preflight(self.pilot.store, missing_replication)
@@ -1324,7 +1480,7 @@ class CandidateWorkflow(unittest.TestCase):
         with patch.dict(engine.ROLES):
             for kind in ("design_arbiter", "baseline_analysis", "research_codebase", "research_external", "meta_review"):
                 del engine.ROLES[kind]
-            self.initialize(designRoute="dual")
+            self.initialize(legacy=True, designRoute="dual")
         self.approve_topic()
         gemini = self.seal("gemini_draft")
         opus = self.seal("opus_draft")

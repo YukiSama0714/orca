@@ -1,4 +1,4 @@
-"""Validate a baseline review and carry its blocker IDs across reviewed revisions."""
+"""Validate reviews and carry its blocker IDs across reviewed revisions."""
 from evidence import need
 
 
@@ -25,7 +25,10 @@ def open_ids(history):
     return {key for key, state in history.items() if state == "open"}
 
 
-def author_responses(handoff, history):
+def check_author_responses(handoff, history):
+    if not open_ids(history):
+        need(handoff.get("responses", []) == [], "no open blockers to respond to")
+        return
     responses = indexed(handoff.get("responses"), "responses")
     need(responses.keys() == open_ids(history),
          "responses must address each previous open blocker exactly once")
@@ -62,3 +65,20 @@ def blocker_states(handoff, previous):
         updated[key] = "closed" if expected == "closed" else "open"
     updated.update(dict.fromkeys(current, "open"))
     return updated
+
+
+def validate_proposed_amendment(handoff):
+    proposal = handoff.get("proposed_amendment")
+    need(proposal is None or (isinstance(proposal, str) and proposal.strip() and len(proposal) <= 4000),
+         "proposed_amendment must be nonblank and at most 4000 characters")
+
+
+def validate_review_delivery(handoff, subject_sha, previous_states, author_session, reviewer_session):
+    need(reviewer_session != author_session, "reviewer is the author")
+    need(handoff.get("subject_sha256") == subject_sha, "review targets a different version")
+    need(handoff.get("verdict") in ("approved", "changes_requested"), "invalid review verdict")
+    validate_proposed_amendment(handoff)
+    return {
+        "decision": {key: handoff[key] for key in ("subject_sha256", "verdict")},
+        "blocker_states": blocker_states(handoff, previous_states),
+    }
