@@ -56,10 +56,13 @@ def blind_slots(root, state, pair):
 
 
 def facts_for(request, *, confirmed_at_creation=False):
+    raw = request.get("facts")
+    require(raw is None or isinstance(raw, str), "facts must be a string")
     facts = {}
     if confirmed_at_creation:
-        text = request.get("facts") or "No additional user-supplied facts."
-        facts["BRIEF.md"] = text.encode()
+        if request.get("skipFacts") is True and raw and not raw.strip():
+            raw = None
+        facts["BRIEF.md"] = (raw or "No additional user-supplied facts.").encode()
     if request["template"] == "fcfs":
         profile = BUNDLE / "experiments/fcfs"
         manifest = load(profile / "provenance.json")

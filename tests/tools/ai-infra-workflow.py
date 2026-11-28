@@ -1,12 +1,14 @@
-from pathlib import Path
+import base64
 from contextlib import closing
 import json
 import os
+from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +49,26 @@ def execution_proof(**fields):
     proof = dict(command=SMOKE_COMMAND, exit_code=2, observed="The required option is missing.", evidence_id="reviewer-smoke")
     proof.update(fields)
     return finding(basis="executed", proof=proof)
+
+
+def strict_config():
+    return {
+        "version": 1,
+        **{
+            slot: {
+                "destination": slot,
+                "profile": f"/home/{slot}/profile",
+                "workdir": f"/home/{slot}/work",
+                "launcher": "/usr/local/bin/orca",
+                "workspaceId": "workspace",
+                "runId": f"run-{slot}",
+                "terminal": f"terminal-{slot}",
+                "canaryMessageId": f"canary-{slot}",
+                "canaryBodySha256": digest(slot.encode()),
+            }
+            for slot in ("gemini", "opus")
+        },
+    }
 
 
 VERIFY_SMOKE = (
@@ -464,6 +486,153 @@ class Recorder:
         }
         if (p.control / "strict-routing" / (stage + ".json")).is_file():
             self.completed[stage].update(remote_environment=kind, remote_run="remote-fixture", model=row["model"])
+
+
+class WorkflowEntry(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "run"
+        workspace = self.root.parent / "project"
+        workspace.mkdir()
+        self.request = {
+            "id": "entry", "workspace": str(workspace), "workspaceId": "workspace",
+            "goal": "Review the baseline.", "runId": "entry_run", "terminal": "entry_terminal",
+        }
+
+    def test_skip_facts_starts_both_scouts_without_recalling_lessons(self):
+        lessons = self.root.parent / "workspace-lessons" / (digest(b"workspace")[:16] + ".json")
+        save(lessons, [{"runId": "prior_run", "lessons": ["A prior lesson."], "summary": "Prior run."}])
+        brief = b" CPU only.\n"
+        run = engine.operate(self.root, "create", {**self.request, "skipFacts": True, "facts": brief.decode()})
+        self.assertEqual(run["phase"], "research")
+        self.assertEqual([(row["role"], row["status"]) for row in run["stages"]],
+                         [("research_codebase", "ready"), ("research_external", "ready")])
+        pilot = Pilot(self.root)
+        lock = pilot.lock()
+        self.assertNotIn("factsConversation", lock["meta"])
+        self.assertFalse((pilot.control / "roles/facts.md").exists())
+        self.assertEqual(lock["facts"]["BRIEF.md"], digest(brief))
+        self.assertEqual((self.root / "origin/facts/BRIEF.md").read_bytes(), brief)
+        with patch.object(Pilot, "transport", return_value=Recorder()):
+            for _ in run["stages"]:
+                run = engine.operate(self.root, "advance", {})
+        for row in run["stages"]:
+            self.assertEqual(row["status"], "running")
+            inputs = tree_files(pilot.work / "jobs" / row["id"] / "inputs")
+            self.assertEqual(inputs["facts/BRIEF.md"], brief)
+            self.assertNotIn("prior-lessons.md", inputs)
+
+    def test_fcfs_skip_facts_freezes_its_protocol_before_research(self):
+        run = engine.operate(self.root, "create", {
+            **self.request, "template": "fcfs", "skipFacts": True, "facts": "Measure queue order.",
+        })
+        self.assertEqual(run["phase"], "research")
+        self.assertEqual([(row["role"], row["status"]) for row in run["stages"]], [("research", "ready")])
+        facts = tree_files(self.root / "origin/facts")
+        manifest = json.loads(facts["provenance.json"])
+        self.assertEqual(facts["BRIEF.md"], (
+            f"Measure queue order.\nFCFS benchmark source commit {manifest['commit']}; GPU budget is zero."
+        ).encode())
+        self.assertEqual(facts["FCFS-CONTRACT.md"], (BUNDLE / "experiments/fcfs/contract.md").read_bytes())
+        for name, file in manifest["files"].items():
+            self.assertEqual(digest(facts["source/" + name]), file["sha256"])
+        self.assertEqual(Pilot(self.root).lock()["facts"], {name: digest(raw) for name, raw in facts.items()})
+
+    def assert_invalid_create_fields(self, root, request, phase):
+        for key, values, expected in (
+            ("skipFacts", (None, 0, 1, "false", "yes"), "skipFacts must be a boolean"),
+            ("facts", (0, False, [], {}), "facts must be a string"),
+        ):
+            for value in values:
+                with self.subTest(phase=phase, key=key, value=value), self.assertRaisesRegex(ValueError, expected):
+                    engine.operate(root, "create", {**request, key: value})
+
+    def test_create_replay_preserves_the_frozen_skip_facts_choice(self):
+        for skip in (False, True):
+            with self.subTest(skipFacts=skip):
+                root = self.root.parent / f"run-{skip}"
+                request = {**self.request, "id": f"entry-{skip}"}
+                if skip:
+                    request["skipFacts"] = True
+                replay = {**request, "skipFacts": skip}
+                changed = {**request, "skipFacts": not skip}
+                self.assert_invalid_create_fields(root, request, "initial create")
+                with patch.object(Pilot, "initialize", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                    engine.operate(root, "create", request)
+                frozen = root / "origin/request.json"
+                original_bytes = frozen.read_bytes()
+                self.assertEqual(original_bytes, engine.encoded({
+                    **request, "opusProvider": "claude", "template": "vllm", "designRoute": "single",
+                }))
+                self.assert_invalid_create_fields(root, replay, "interrupted initialization")
+                with self.assertRaisesRegex(ValueError, "existing bytes differ"):
+                    engine.operate(root, "create", changed)
+                run = engine.operate(root, "create", replay)
+                self.assertEqual(run["phase"], "research" if skip else "facts")
+                self.assert_invalid_create_fields(root, replay, "completed initialization")
+                self.assertEqual(engine.operate(root, "create", request), run)
+                self.assertEqual(engine.operate(root, "create", replay), run)
+                with self.assertRaisesRegex(ValueError, "Run already exists with a different request"):
+                    engine.operate(root, "create", changed)
+                self.assertEqual(frozen.read_bytes(), original_bytes)
+
+    def test_skip_facts_blank_notes_use_the_placeholder(self):
+        placeholder = b"No additional user-supplied facts."
+        for index, (notes, expected) in enumerate((
+            ({}, placeholder), ({"facts": None}, placeholder), ({"facts": ""}, placeholder),
+            ({"facts": " \t\n"}, placeholder), ({"facts": "  CPU only. \n"}, b"  CPU only. \n"),
+        )):
+            with self.subTest(notes=notes):
+                root = self.root.parent / f"notes-{index}"
+                engine.operate(root, "create", {**self.request, "id": root.name, "skipFacts": True, **notes})
+                self.assertEqual((root / "origin/facts/BRIEF.md").read_bytes(), expected)
+
+    def test_legacy_whitespace_brief_resumes_byte_for_byte(self):
+        brief = b" \t\n"
+        request = {**self.request, "facts": brief.decode()}
+        frozen = self.root / "origin/request.json"
+        legacy_bytes = engine.encoded({
+            **request, "opusProvider": "claude", "template": "vllm", "designRoute": "single",
+        })
+        frozen.parent.mkdir(parents=True)
+        frozen.write_bytes(legacy_bytes)
+        frozen_brief = frozen.parent / "facts/BRIEF.md"
+        frozen_brief.parent.mkdir()
+        frozen_brief.write_bytes(brief)
+        run = engine.operate(self.root, "create", {**request, "skipFacts": False})
+        self.assertEqual(run["phase"], "research")
+        self.assertEqual(frozen.read_bytes(), legacy_bytes)
+        self.assertEqual(frozen_brief.read_bytes(), brief)
+        self.assertEqual(Pilot(self.root).lock()["facts"]["BRIEF.md"], digest(brief))
+
+    def test_strict_input_validates_exact_config_bytes_without_ssh(self):
+        config = strict_config()
+        invalid_json = {"status": "invalid", "reasonCode": "invalid_json"}
+        invalid_schema = {"status": "invalid", "reasonCode": "invalid_schema"}
+        isolated_runner = (
+            "import runpy, sys\n"
+            "def forbid_subprocess(event, args):\n"
+            "    if event == 'subprocess.Popen':\n"
+            "        raise AssertionError('validation tried to start a subprocess')\n"
+            "sys.addaudithook(forbid_subprocess)\n"
+            "runpy.run_path(sys.argv.pop(1), run_name='__main__')\n"
+        )
+        for raw, expected in (
+            (b"\xef\xbb\xbf" + engine.encoded(config), {"status": "ready"}),
+            (engine.encoded({**config, "version": 1.0}), invalid_schema),
+            (b'{"private": ', invalid_json),
+            (b'{"private": "\xff"}', invalid_json),
+            (b'{"version": 1}', invalid_schema),
+        ):
+            with self.subTest(raw=raw):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", isolated_runner, str(BUNDLE / "strict_input.py"), "validate"],
+                    input=json.dumps({"rawBase64": base64.b64encode(raw).decode()}),
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(json.loads(result.stdout), expected)
+                self.assertEqual(result.stderr, "")
 
 
 class FullWorkflow(unittest.TestCase):
@@ -963,6 +1132,34 @@ class CandidateWorkflow(unittest.TestCase):
         self.approve_topic(designRoute="strict")
         self.assertEqual(self.run["phase"], "isolation")
         self.assertEqual(engine.operate(self.root, "status", {})["designRoute"], "strict")
+
+    def test_non_posix_strict_decisions_open_isolation_without_preflight(self):
+        self.initialize()
+        frozen = self.root / "strict-pair.json"
+        config = engine.encoded(strict_config())
+        frozen.write_bytes(config)
+        with (
+            patch.object(engine, "os", SimpleNamespace(name="nt", environ=os.environ)),
+            patch.object(strict_pair, "preflight") as preflight,
+            patch.object(strict_pair, "call", side_effect=AssertionError("unexpected SSH call")) as ssh,
+        ):
+            self.approve_topic(designRoute="strict")
+            for kind in ("plan", "design"):
+                self.assertEqual(self.run["phase"], "isolation")
+                self.assertEqual(self.run["status"], "awaiting_decision")
+                self.assertEqual(self.run["gate"]["choices"], ["retry", "dual", "single", "stop"])
+                self.assertEqual(self.run["error"], "strict coordination needs private POSIX run directories")
+                self.assertEqual(self.state()["pendingDesign"], kind)
+                self.assertEqual(frozen.read_bytes(), config)
+                self.assertFalse((self.root / "control/strict").exists())
+                if kind == "plan":
+                    self.decide("single")
+                    self.seal("plan")
+                    self.seal("review")
+                    self.measure()
+                    self.decide("develop", designRoute="strict")
+            preflight.assert_not_called()
+            ssh.assert_not_called()
 
     def measure(self, **analysis_fields):
         self.seal("baseline")

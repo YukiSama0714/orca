@@ -106,6 +106,20 @@ def start_meta_review(state, lock):
     enqueue(state, "meta_review", links)
 
 
+def normalize_create_request(req):
+    if "skipFacts" in req:
+        require(isinstance(req["skipFacts"], bool), "skipFacts must be a boolean")
+    if req.get("facts") is not None:
+        require(isinstance(req["facts"], str), "facts must be a string")
+    filtered = {key: value for key, value in req.items() if key != "skipFacts" or value is True}
+    return {
+        **filtered,
+        "opusProvider": req.get("opusProvider", "claude"),
+        "template": req.get("template", "vllm"),
+        "designRoute": req.get("designRoute", "single"),
+    }
+
+
 def create(root, req):
     for name in ("id", "workspaceId", "goal", "workspace", "terminal", "runId"):
         require(isinstance(req.get(name), str) and req[name].strip(), "missing " + name)
@@ -118,12 +132,6 @@ def create(root, req):
         req.get("opusProvider", "claude") in ("claude", "antigravity"),
         "unsupported Opus provider",
     )
-    req = {
-        **req,
-        "opusProvider": req.get("opusProvider", "claude"),
-        "template": req.get("template", "vllm"),
-        "designRoute": req.get("designRoute", "single"),
-    }
     model_route(req, "opus")
     origin = root / "origin"
     immutable(origin / "request.json", encoded(req))
@@ -132,9 +140,10 @@ def create(root, req):
     prior_lock = p.control / "input-lock.json"
     previous = (load(safe_file(root, "control/input-lock.json"))["meta"]
                 if prior_lock.exists() or prior_lock.is_symlink() else None)
+    skip_facts = bool(req.get("skipFacts", False))
     converse = (
         previous.get("factsConversation", False) if previous is not None
-        else not (origin / "facts/BRIEF.md").is_file()
+        else (not skip_facts and not (origin / "facts/BRIEF.md").is_file())
     )
     freeze_template = previous is None or "template" in previous
     install_inputs(origin / "facts", facts_for(req, confirmed_at_creation=not converse))
@@ -203,6 +212,7 @@ def begin_design(root, state, kind):
         if state["designRoute"] == "strict":
             config_file = root / "strict-pair.json"
             try:
+                require(os.name == "posix", "strict coordination needs private POSIX run directories")
                 if not config_file.is_file():
                     raise ValueError(
                         "Configure two independently administered author environments for strict mode"
@@ -1117,6 +1127,7 @@ def artifact(root, state, req):
 
 def operate(root, action, req):
     if action == "create":
+        req = normalize_create_request(req)
         root.mkdir(parents=True, exist_ok=True)
     require(root.is_dir() and not root.is_symlink(), "run folder does not exist")
     dbpath = root / "workflow.sqlite"
@@ -1135,14 +1146,8 @@ def operate(root, action, req):
         state = json.loads(record[0]) if record else None
         if action == "create":
             if state:
-                normalized = {
-                    "template": "vllm",
-                    "designRoute": "single",
-                    "opusProvider": "claude",
-                    **req,
-                }
                 require(
-                    load(root / "origin/request.json") == normalized,
+                    load(root / "origin/request.json") == req,
                     "Run already exists with a different request",
                 )
                 return shown(root, state)
