@@ -85,6 +85,19 @@ def moving(state, phase):
     state.pop("error", None)
 
 
+def pause(state):
+    require(state["status"] in ("running", "paused"), "only a running workflow can be paused")
+    if state["status"] == "running":
+        state["status"] = "paused"
+
+
+def resume(state):
+    require(state["status"] in ("paused", "running"), "only a paused workflow can be resumed")
+    if state["status"] == "paused":
+        state["status"] = "running"
+        state.pop("error", None)
+
+
 def start_research(state, lock):
     moving(state, "research")
     if state["template"] == "vllm" and has_capability(lock, "parallel_research"):
@@ -1168,6 +1181,10 @@ def operate(root, action, req):
                 decide(root, state, req)
             elif action == "meta-review":
                 start_meta_review(state, Pilot(root).lock())
+            elif action == "pause":
+                pause(state)
+            elif action == "resume":
+                resume(state)
             else:
                 try:
                     advance(root, state, action == "collect")
@@ -1200,7 +1217,8 @@ if __name__ == "__main__":
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument(
         "action",
-        choices=("create", "status", "advance", "collect", "decide", "artifact", "context", "context-material", "isolated-chat", "meta-review"),
+        choices=("create", "status", "advance", "collect", "pause", "resume", "decide", "artifact",
+                 "context", "context-material", "isolated-chat", "meta-review"),
     )
     args = parser.parse_args()
     try:

@@ -1133,6 +1133,86 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertEqual(self.run["phase"], "isolation")
         self.assertEqual(engine.operate(self.root, "status", {})["designRoute"], "strict")
 
+    def test_pause_preserves_active_stages_and_collects_the_original_receipt_on_resume(self):
+        self.initialize()
+        self.seal("facts")
+        self.decide("confirm")
+        scout = self.start("research_codebase")
+        queued = self.stage("research_external")
+        self.assertEqual(queued["status"], "ready")
+        before = {**self.state(), "error": "Previous transient error"}
+        self.write_state(before)
+
+        paused = engine.operate(self.root, "pause", {})
+        self.assertEqual(paused["status"], "paused")
+        self.assertFalse(paused["canDistillLessons"])
+        persisted = {**before, "status": "paused", "updatedAt": paused["updatedAt"]}
+        self.assertEqual(self.state(), persisted)
+        self.native.finish(self.pilot, scout)
+        completion = self.native.status(scout["id"]).copy()
+        receipt = self.pilot.store / "stages" / scout["id"] / "receipt.json"
+        with patch.object(engine, "now", return_value="unexpected update"):
+            for action in ("status", "pause", "advance", "collect"):
+                self.assertEqual(engine.operate(self.root, action, {}), paused)
+        self.assertEqual(self.state(), persisted)
+        self.assertNotIn(queued["id"], self.native.dispatched)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.native.status(scout["id"]), completion)
+
+        resumed = engine.operate(self.root, "resume", {})
+        self.assertEqual(resumed["status"], "running")
+        expected = {**persisted, "status": "running", "updatedAt": resumed["updatedAt"]}
+        del expected["error"]
+        self.assertEqual(self.state(), expected)
+        with patch.object(engine, "now", return_value="unexpected update"):
+            self.assertEqual(engine.operate(self.root, "resume", {}), resumed)
+        self.assertEqual(self.state(), expected)
+
+        self.advance()
+        self.assertEqual(self.stage("research_external")["status"], "running")
+        self.run = engine.operate(self.root, "collect", {})
+        self.assertEqual(self.stage("research_codebase")["status"], "sealed")
+        self.assertEqual(self.stage("research_codebase")["dispatchId"], scout["dispatchId"])
+        sealed = next(row for row in self.state()["stages"] if row["id"] == scout["id"])
+        self.assertEqual(sealed["sha256"], digest(receipt.read_bytes()))
+        done = engine.load(receipt)["done"]
+        self.assertEqual((done["dispatch"], done["session"], done["message_id"]),
+                         (scout["dispatchId"], scout["session"], completion["mail_id"]))
+
+    def test_pause_and_resume_preserve_the_terminal_state_during_meta_review(self):
+        self.initialize()
+        self.seal("facts")
+        self.decide("stop")
+        self.run = engine.operate(self.root, "meta-review", {})
+        worker = self.start("meta_review")
+        original = self.state()
+        paused = engine.operate(self.root, "pause", {})
+        self.assertEqual(self.state(), {**original, "status": "paused", "updatedAt": paused["updatedAt"]})
+        self.assertEqual(original["terminalState"], {"status": "stopped", "phase": "stop"})
+        self.native.finish(self.pilot, worker)
+        self.assertEqual(engine.operate(self.root, "collect", {}), paused)
+        resumed = engine.operate(self.root, "resume", {})
+        self.assertEqual(self.state(), {**original, "updatedAt": resumed["updatedAt"]})
+        self.advance()
+        self.assertEqual((self.run["status"], self.run["phase"]), ("stopped", "stop"))
+        self.assertEqual(self.stage("meta_review")["status"], "sealed")
+        self.assertNotIn("terminalState", self.state())
+
+    def test_pause_and_resume_reject_ineligible_runs_without_writing_state(self):
+        self.initialize()
+        before = self.state()
+        for status in ("awaiting_decision", "blocked", "stopped", "completed", "archived"):
+            state = {**before, "status": status}
+            self.write_state(state)
+            for action, message in (
+                ("pause", "only a running workflow can be paused"),
+                ("resume", "only a paused workflow can be resumed"),
+            ):
+                with self.subTest(status=status, action=action):
+                    with self.assertRaisesRegex(ValueError, message):
+                        engine.operate(self.root, action, {})
+                    self.assertEqual(self.state(), state)
+
     def test_non_posix_strict_decisions_open_isolation_without_preflight(self):
         self.initialize()
         frozen = self.root / "strict-pair.json"
