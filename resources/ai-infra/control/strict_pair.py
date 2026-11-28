@@ -176,7 +176,6 @@ class Author:
         slots = {"gemini_draft": "gemini", "opus_draft": "opus"}
         self.slot = slots[row["role"]]
         self.ep = config[self.slot]
-        self.route = self.slot
         self.proof = row["isolationProof"]
         require(
             self.proof.get("config") == config_digest(config),
@@ -201,7 +200,7 @@ class Author:
         jobs.chmod(0o700)
         dircheck(jobs)
         meta = load(root / "control" / "run-meta.json")
-        expected_provider, model = model_route(meta, self.route)
+        expected_provider, model = model_route(meta, self.slot)
         self.spec = load(job / "assignment.json")
         require(
             (self.spec["kind"], self.spec["stage"]) == (row["role"], self.stage)
@@ -280,13 +279,13 @@ def dispatch(root, config, row, spec_path, prompt_path, job_directory):
         "strict input assignment mismatch",
     )
     inputs = tree_files(job_directory / "inputs")
+    input_hashes = {name: digest(data) for name, data in inputs.items()}
     require(
-        {k: digest(v) for k, v in inputs.items()} == manifest["files"],
+        input_hashes == manifest["files"],
         "strict input bytes differ from the frozen mount",
     )
     neutral = {
-        name: digest(data)
-        for name, data in inputs.items()
+        name: checksum for name, checksum in input_hashes.items()
         if not name.startswith("prior-delivery/")
     }
     # Both authors must receive identical substantive inputs before the second native launch.
@@ -317,11 +316,11 @@ def dispatch(root, config, row, spec_path, prompt_path, job_directory):
         require(digest(workflow) == author.spec["workflow_sha256"], "draft workflow rules differ from freeze")
         files["AGENTS.md"] = packed(workflow)
         files["CLAUDE.md"] = packed(safe_file(job_directory, "CLAUDE.md").read_bytes())
-    prompt = prompt.replace(str(job_directory), str(author.job)).replace(
+    prompt_bytes = prompt.replace(str(job_directory), str(author.job)).replace(
         "Placement: local Orca workspace.", "Placement: private native Orca workspace."
-    )
-    immutable(author.prompt, prompt.encode())
-    files["prompt.txt"] = packed(prompt.encode())
+    ).encode()
+    immutable(author.prompt, prompt_bytes)
+    files["prompt.txt"] = packed(prompt_bytes)
     save(
         author.folder / (author.stage + ".mounts.json"),
         {name: rec["sha256"] for name, rec in files.items()},
@@ -330,7 +329,7 @@ def dispatch(root, config, row, spec_path, prompt_path, job_directory):
     require(response["job"] == str(author.job), "wrong remote stage directory")
     return author.native.dispatch(
         author.scoped(author.stage),
-        author.route,
+        author.slot,
         author.prompt,
         [],
         author.scoped(author.follow) if author.follow else None,

@@ -1,5 +1,4 @@
 """Inspect the actual raw semantic evidence, source identity, and work checks from the accepted vLLM plan."""
-from pathlib import Path
 import hashlib,json
 def verify(store, facts, stage):
     load=lambda p:json.loads(p.read_bytes())

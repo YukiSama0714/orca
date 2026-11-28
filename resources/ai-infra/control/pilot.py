@@ -345,10 +345,11 @@ class Pilot:
         already_started=native_intent.is_file() and (self.control/'native'/(stage+'.start.json')).is_file()
         head=(load(self.control/'preflight'/(stage+'.json'))['plan_head'] if already_started else plan_head.check(self.store,spec))
         spec_path = self.spec_file(stage)
-        assignment = encoded(spec)
         if spec_path.exists():
-            require(load(spec_path) == spec, 'existing assignment differs from the dispatch')
             assignment = spec_path.read_bytes()
+            require(json.loads(assignment) == spec, 'existing assignment differs from the dispatch')
+        else:
+            assignment = encoded(spec)
         immutable(spec_path, assignment)
         job=physical_subdir(physical_subdir(self.work, 'jobs'), stage)
         immutable(job/'assignment.json',assignment)
@@ -360,7 +361,7 @@ class Pilot:
             content=admission.safe_file(self.control,name).read_bytes()
             require(digest(content)==expected,'frozen task helper changed: '+name)
             immutable(job/name,content)
-        out=physical_subdir(job, 'out')
+        physical_subdir(job, 'out')
         projected=self.inputs(data,spec,correction)
         mounted=install_inputs(job/'inputs',projected)
         log_once(self.control/'mounts'/(stage+'.json'),dict(stage=stage,files=mounted,when='before_native_dispatch',

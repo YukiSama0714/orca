@@ -98,12 +98,9 @@ export async function prepareLocalCoordinator(
       return missing.map(({ id, roles }) => [roles, agent, id].join(' / ')).join(', ')
     })
   )
-  if (unavailable.some(Boolean)) {
-    throw new Error(
-      `Confirm the following models in Orca_plus Settings: ${unavailable
-        .filter(Boolean)
-        .join(' / ')}`
-    )
+  const missingDescription = unavailable.filter(Boolean).join(' / ')
+  if (missingDescription) {
+    throw new Error(`Confirm the following models in Orca_plus Settings: ${missingDescription}`)
   }
   return { runtime, selector, workspace, opusModel }
 }

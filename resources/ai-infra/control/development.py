@@ -9,7 +9,7 @@ import evidence
 import review_verdict
 from admission import require, safe_file
 from evidence import MANIFEST
-from stage_catalog import BASELINE_KINDS, BUSINESS_REVIEWS, META_REVIEW_PARENTS, REVIEWED, ROLES, SMOKE_REVIEWERS
+from stage_catalog import BASELINE_KINDS, BUSINESS_REVIEWS, REVIEWED, ROLES, SMOKE_REVIEWERS
 
 
 def git(path, *args):

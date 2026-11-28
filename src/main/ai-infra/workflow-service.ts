@@ -12,6 +12,8 @@ import {
   type AiInfraDecision,
   type AiInfraRun
 } from '../../shared/ai-infra/workflow'
+import { errorMessage } from '../../shared/errors/error-message'
+import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
 import { bindWorkflowRun, prepareLocalCoordinator } from './workflow-coordinator'
 import { freezeExperimentTarget } from './workflow-ssh'
 import { runWorkflowProgram, workflowProfileDirectory } from './workflow-process'
@@ -19,6 +21,7 @@ import { runWorkflowProgram, workflowProfileDirectory } from './workflow-process
 const pending = new Map<string, Promise<AiInfraRun>>()
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const reportFailures = new Map<string, string>()
+const workflowText = lazyZodSchema(() => z.object({ text: z.string() }))
 let quitting = false
 
 function runDirectory(id: string) {
@@ -52,7 +55,6 @@ async function saveView(run: AiInfraRun) {
   const tmp = `${view}.${randomUUID()}`
   await writeFile(tmp, JSON.stringify(run), { mode: 0o600, flag: 'wx' })
   await rename(tmp, view)
-  return run
 }
 
 async function cachedView(id: string) {
@@ -60,6 +62,23 @@ async function cachedView(id: string) {
     return aiInfraRun.parse(JSON.parse(await readFile(join(runDirectory(id), 'view.json'), 'utf8')))
   } catch {
     return recoverView(id)
+  }
+}
+
+function initializingView(
+  id: string,
+  { workspaceId, goal }: Pick<AiInfraRun, 'workspaceId' | 'goal'>,
+  location: string
+): AiInfraRun {
+  return {
+    id,
+    workspaceId,
+    goal,
+    phase: 'initialize',
+    status: 'running',
+    updatedAt: new Date().toISOString(),
+    location,
+    stages: []
   }
 }
 
@@ -74,16 +93,7 @@ async function recoverView(id: string): Promise<AiInfraRun> {
         executionTarget: z.object({ destination: z.string() }).optional()
       })
       .parse(JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8')))
-    return {
-      id,
-      workspaceId: spec.workspaceId,
-      goal: spec.goal,
-      phase: 'initialize',
-      status: 'running',
-      updatedAt: new Date().toISOString(),
-      location: spec.executionTarget?.destination ?? 'local',
-      stages: []
-    }
+    return initializingView(id, spec, spec.executionTarget?.destination ?? 'local')
   }
 }
 
@@ -96,8 +106,8 @@ function schedule(run: AiInfraRun) {
   const timer = setTimeout(
     () => {
       timers.delete(run.id)
-      void advanceWorkflow(run.id).catch((e: unknown) => {
-        reportFailures.set(run.id, e instanceof Error ? e.message : String(e))
+      void advanceWorkflow(run.id).catch((error: unknown) => {
+        reportFailures.set(run.id, errorMessage(error))
       })
     },
     pollingReceiptsOnly ? 30_000 : 5000
@@ -121,7 +131,7 @@ export async function resumeWorkflowMonitor() {
       await saveView(view)
       schedule(view)
     } catch (error) {
-      reportFailures.set(id, error instanceof Error ? error.message : String(error))
+      reportFailures.set(id, errorMessage(error))
     }
   }
 }
@@ -148,7 +158,8 @@ export async function getWorkflow(id: string): Promise<AiInfraRun> {
 }
 
 export async function createWorkflow(input: AiInfraCreate) {
-  const prepared = await prepareLocalCoordinator(input.workspaceId, input.opusProvider ?? 'claude')
+  const opusProvider = input.opusProvider ?? 'claude'
+  const prepared = await prepareLocalCoordinator(input.workspaceId, opusProvider)
   const executionTarget = input.ssh ? await freezeExperimentTarget(input.ssh) : undefined
   const id = randomUUID()
   const parent = workflowProfileDirectory()
@@ -160,7 +171,7 @@ export async function createWorkflow(input: AiInfraCreate) {
     workspaceId: input.workspaceId,
     goal: input.goal,
     facts: input.facts,
-    opusProvider: input.opusProvider ?? 'claude',
+    opusProvider,
     opusModel: prepared.opusModel,
     template: input.template ?? 'vllm',
     designRoute: input.designRoute,
@@ -173,16 +184,7 @@ export async function createWorkflow(input: AiInfraCreate) {
     mode: 0o600,
     flag: 'wx'
   })
-  await saveView({
-    id,
-    workspaceId: input.workspaceId,
-    goal: input.goal,
-    phase: 'initialize',
-    status: 'running',
-    updatedAt: new Date().toISOString(),
-    location: input.ssh?.host || 'local',
-    stages: []
-  })
+  await saveView(initializingView(id, input, input.ssh?.host || 'local'))
   return advanceWorkflow(id)
 }
 
@@ -199,7 +201,7 @@ export function advanceWorkflow(id: string): Promise<AiInfraRun> {
       : {}
     return updateWorkflowView(id, initial ? 'create' : 'collect', request)
   })().catch((error: unknown) => {
-    reportFailures.set(id, error instanceof Error ? error.message : String(error))
+    reportFailures.set(id, errorMessage(error))
     throw error
   })
   return trackMutation(id, work)
@@ -215,20 +217,16 @@ function trackMutation(id: string, operation: Promise<AiInfraRun>) {
   return work
 }
 
+function queueMutation(id: string, operation: () => Promise<AiInfraRun>) {
+  return trackMutation(id, (pending.get(id) ?? Promise.resolve()).then(operation))
+}
+
 export function decideWorkflow(id: string, input: AiInfraDecision) {
-  const before = pending.get(id)
-  return trackMutation(
-    id,
-    (before ?? Promise.resolve()).then(() => applyDecision(id, input))
-  )
+  return queueMutation(id, () => applyDecision(id, input))
 }
 
 export function distillWorkflowLessons(id: string) {
-  const before = pending.get(id)
-  return trackMutation(
-    id,
-    (before ?? Promise.resolve()).then(() => updateWorkflowView(id, 'meta-review'))
-  )
+  return queueMutation(id, () => updateWorkflowView(id, 'meta-review'))
 }
 
 async function applyDecision(id: string, input: AiInfraDecision) {
@@ -264,8 +262,7 @@ async function updateWorkflowView(id: string, action: string, input?: unknown) {
 }
 
 export async function readWorkflowArtifact(id: string, stageId: string, name: string) {
-  const result = await engine(id, 'artifact', { stageId, name })
-  return z.object({ text: z.string() }).parse(result).text
+  return workflowText.parse(await engine(id, 'artifact', { stageId, name })).text
 }
 
 export async function readWorkflowTaskContext(id: string, stageId: string) {
@@ -273,8 +270,7 @@ export async function readWorkflowTaskContext(id: string, stageId: string) {
 }
 
 export async function readWorkflowTaskMaterial(id: string, stageId: string, name: string) {
-  const result = await engine(id, 'context-material', { stageId, name })
-  return z.object({ text: z.string() }).parse(result).text
+  return workflowText.parse(await engine(id, 'context-material', { stageId, name })).text
 }
 
 export async function readWorkflowIsolatedChat(id: string, stageId: string, cursor?: string) {

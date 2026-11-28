@@ -12,14 +12,12 @@ export function AiInfraSelect<T extends string>({
   label,
   value,
   options,
-  onChange,
-  disabled
+  onChange
 }: {
   label: string
   value: T
   options: readonly { value: T; label: string }[]
   onChange: (value: T) => void
-  disabled?: boolean
 }) {
   const id = useId()
   return (
@@ -27,7 +25,6 @@ export function AiInfraSelect<T extends string>({
       <Label htmlFor={id}>{label}</Label>
       <Select
         value={value}
-        disabled={disabled}
         onValueChange={(next) => {
           const option = options.find((item) => item.value === next)
           if (option) {

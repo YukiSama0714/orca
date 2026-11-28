@@ -119,6 +119,7 @@ class NativeDriver:
 
     def dispatch(self, stage, route, prompt, dependencies, follow=None):
         prior = self.file(stage, "start")
+        title = "AI Infra · " + stage
         agent, model = model_route(self.meta, route)
         previous = self.status(follow) if follow else None
         if previous is not None:
@@ -156,7 +157,7 @@ class NativeDriver:
                     for j in tasks
                     if j.get("dispatch_id")
                     and j.get("spec") == prompt.read_text()
-                    and (j.get("task_title") == "AI Infra · " + stage or follow)
+                    and (j.get("task_title") == title or follow)
                 ]
                 if len(matches) == 1:
                     j = matches[0]
@@ -202,7 +203,7 @@ class NativeDriver:
                     "--to",
                     "dispatch:" + previous["dispatch"],
                     "--subject",
-                    "AI Infra · " + stage,
+                    title,
                     "--body-file",
                     str(prompt),
                     "--full",
@@ -218,7 +219,7 @@ class NativeDriver:
                     "--spec-file",
                     str(prompt),
                     "--task-title",
-                    "AI Infra · " + stage,
+                    title,
                     "--keep-open",
                 ]
                 if agent in ("codex", "claude"):

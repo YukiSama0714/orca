@@ -1,12 +1,11 @@
 """Current baseline plan for a single coordinating dispatcher. Each predecessor has one immutable successor slot."""
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
 
-from admission import anchor_for, checked_parents, encode, hash_format, identity, read, require, safe_file
+from admission import anchor_for, checked_parents, encode, hash_format, identity, publish, read, require, safe_file
 
 ROLES = {"review", "baseline", "replication"}
 
@@ -71,12 +70,9 @@ def advance(store, ref, previous=None):
         edgefolder.mkdir()
         edge=encode({**anchor,"previous":previous,"next":ref})
         (edgefolder/"edge.json").write_bytes(edge)
-        try:
-            os.rename(edgefolder,target)
+        if publish(edgefolder,target):
             status="advanced"
-        except OSError:
-            if not target.is_dir():
-                raise
+        else:
             require(safe_file(target,"edge.json").read_bytes()==edge,"a competing revision already advanced this head")
             status="already_applied"
     return {"status":status,"current":chain(store,anchor)[-1]}

@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -14,7 +13,7 @@ import uuid
 
 BUNDLE = Path(__file__).resolve().parent
 sys.path[:0] = [str(BUNDLE / "control"), str(BUNDLE / "tooling")]
-from pilot import Pilot, encoded, load, require
+from pilot import Pilot, encoded, load, now, require
 from native_driver import activity_ms
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import safe_file
@@ -35,10 +34,6 @@ LEDGER_STAGES = {
     "baseline_analysis": "baseline_analysis", "implementation": "candidate",
     "code_review": "code_review", "candidate_verification": "verification", "assessment": "assessment",
 }
-
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
 
 
 def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
@@ -440,8 +435,8 @@ def clean_delivery(root, state, lock, review, verified):
 def finish_phase(root, state, rows, *, lock=None):
     if lock is None:
         lock = Pilot(root).lock()
-    kind = rows[-1]["role"]
     row = rows[-1]
+    kind = row["role"]
 
     def receipt(s):
         return load(package(root, s) / "receipt.json")
@@ -452,10 +447,7 @@ def finish_phase(root, state, rows, *, lock=None):
             for r in state["stages"]
             if r.get("pair") == row["pair"] and r["status"] == "sealed"
         ]
-        require(
-            len(drafts) == 2 and all(r["status"] == "sealed" for r in drafts),
-            "both drafts must be sealed",
-        )
+        require(len(drafts) == 2, "both drafts must be sealed")
         require(
             drafts[0]["session"] != drafts[1]["session"],
             "independent designs share a session",

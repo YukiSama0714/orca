@@ -1,6 +1,5 @@
 """Preflight and freeze handoffs for an Orca run. The coordinator owns the store and supplies verified native completion events."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -11,7 +10,7 @@ import tempfile
 
 import evidence
 import dispatch_lineage
-from materials import immutable
+from materials import digest, immutable
 import review_verdict
 from stage_catalog import (
     BASELINE_KINDS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
@@ -22,10 +21,6 @@ from stage_catalog import (
 
 def encode(obj):
     return (json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def read(path):

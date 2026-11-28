@@ -44,7 +44,7 @@ def known_identities(state, extra_identities=()):
 
 
 def prepare_entry(state, entry, *, extra_identities=()) -> tuple[list[dict], str]:
-    verify_ledger_state(state)
+    raw = verify_ledger_state(state) or HEADER
     ledger = state.get("ledger") or []
     identities = known_identities(state, extra_identities)
     redact = re.compile("|".join(map(re.escape, identities))) if identities else None
@@ -58,8 +58,7 @@ def prepare_entry(state, entry, *, extra_identities=()) -> tuple[list[dict], str
         cells[key] = "'" + value if value.startswith(("=", "+", "-", "@")) else value
     if any((row["stage"], row["kind"]) == (cells["stage"], cells["kind"]) for row in ledger):
         return ledger, state["ledgerSha"]
-    next_ledger = [*ledger, cells]
-    return next_ledger, digest(render_ledger(next_ledger))
+    return [*ledger, cells], digest(raw + render_row(cells))
 
 
 def commit_prepared_entry(state, next_ledger, next_sha):
