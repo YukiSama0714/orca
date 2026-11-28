@@ -1,6 +1,6 @@
 import { workflowLabel } from './ai-infra-label'
 import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowLeft, Plus, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/class-names'
@@ -12,48 +12,124 @@ import { hostWorktreeTarget } from '../../../../shared/worktree/host-qualified-i
 import type { AiInfraApi, AiInfraRun } from '../../../../shared/ai-infra/workflow'
 import { AiInfraRunForm } from './AiInfraRunForm'
 import { AiInfraRunDetail } from './AiInfraRunDetail'
+import {
+  discardEntryDraft,
+  getEntryWorkspaceState,
+  openClonedEntrySession,
+  openFreshEntrySession,
+  useEntryWorkspaceState
+} from './ai-infra-entry-draft-store'
+
+function putRun(runs: AiInfraRun[], next: AiInfraRun): AiInfraRun[] {
+  return [next, ...runs.filter((run) => run.id !== next.id)]
+}
+
+type RunListError = { kind: 'list' | 'update'; detail: string }
+
+function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfraApi }) {
   const t = useTranslate()
+  const { draft, pendingCreate, lastCreatedRun } = useEntryWorkspaceState(workspaceId)
+  const submitting = pendingCreate !== null
   const [runs, setRuns] = useState<AiInfraRun[]>([])
-  const [selection, setSelection] = useState<string | null>(null)
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
+  const [adoptedRun, setAdoptedRun] = useState<AiInfraRun | null>(null)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<RunListError | null>(null)
   const [busy, setBusy] = useState(false)
+  const [reuse, setReuse] = useState<{ runId: string; phase: 'loading' | 'error' } | null>(null)
   const mutating = useRef(false)
-  const generation = useRef(0)
+  const generation = useRef({ version: 0 })
+  const cloneRequestRef = useRef<{ id: number; selectedRunId?: string }>({ id: 0 })
+  if (lastCreatedRun && lastCreatedRun !== adoptedRun) {
+    setAdoptedRun(lastCreatedRun)
+    setRuns((current) => putRun(current, lastCreatedRun))
+    setSelectedRunId(lastCreatedRun.id)
+  }
+  const selection = draft
+    ? 'new'
+    : (runs.find((item) => item.id === selectedRunId)?.id ?? runs[0]?.id)
   const run = runs.find((item) => item.id === selection)
   const adopt = useCallback((next: AiInfraRun) => {
-    setRuns((current) => [next, ...current.filter((item) => item.id !== next.id)])
+    setRuns((current) => putRun(current, next))
   }, [])
+  const runId = run?.id
+  useLayoutEffect(() => {
+    const request = cloneRequestRef.current
+    request.selectedRunId = runId
+    return () => {
+      ++request.id
+      request.selectedRunId = undefined
+    }
+  }, [runId])
+  function resetReuse() {
+    ++cloneRequestRef.current.id
+    setReuse(null)
+  }
+  async function reuseRun(id: string) {
+    if (
+      getEntryWorkspaceState(workspaceId).pendingCreate ||
+      cloneRequestRef.current.selectedRunId !== id
+    ) {
+      return
+    }
+    const request = ++cloneRequestRef.current.id
+    const isCurrent = () =>
+      request === cloneRequestRef.current.id && cloneRequestRef.current.selectedRunId === id
+    setReuse({ runId: id, phase: 'loading' })
+    try {
+      const clone = await api.getRunDraft(id)
+      const entry = getEntryWorkspaceState(workspaceId)
+      if (isCurrent() && !entry.pendingCreate && !entry.draft) {
+        openClonedEntrySession(workspaceId, clone)
+        setReuse(null)
+        setError(null)
+      }
+    } catch {
+      if (isCurrent()) {
+        setReuse({ runId: id, phase: 'error' })
+      }
+    }
+  }
   const list = useCallback(async () => {
-    const version = ++generation.current
+    const version = ++generation.current.version
+    const createAtRequest = getEntryWorkspaceState(workspaceId).lastCreatedRun
     setLoading(true)
     try {
       const latest = await api.list(workspaceId)
-      if (version !== generation.current) {
+      if (version !== generation.current.version) {
         return
       }
-      setRuns(latest)
-      setError('')
-      setSelection((selected) =>
-        selected === 'new' || latest.some((row) => row.id === selected)
-          ? selected
-          : (latest[0]?.id ?? 'new')
+      const entry = getEntryWorkspaceState(workspaceId)
+      const created = entry.lastCreatedRun
+      setRuns(
+        created && (created !== createAtRequest || !latest.some((item) => item.id === created.id))
+          ? putRun(latest, created)
+          : latest
       )
+      setError(null)
+      if (latest.length === 0 && !entry.draft && !entry.pendingCreate && !created) {
+        openFreshEntrySession(workspaceId, api)
+      }
     } catch (reason) {
-      if (version === generation.current) {
-        setError(reason instanceof Error ? reason.message : String(reason))
+      if (version === generation.current.version) {
+        setError({ kind: 'list', detail: errorDetail(reason) })
       }
     }
-    if (version === generation.current) {
+    if (version === generation.current.version) {
       setLoading(false)
     }
   }, [api, workspaceId])
   useEffect(() => {
+    const request = generation.current
     void list()
+    return () => {
+      ++request.version
+    }
   }, [list])
-  const runId = run?.id
   const running = run?.status === 'running'
   useEffect(() => {
     if (!runId || !running) {
@@ -62,18 +138,18 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     let stopped = false
     let timer: ReturnType<typeof setTimeout>
     const refresh = async () => {
-      const version = generation.current
+      const version = generation.current.version
       try {
         if (!document.hidden && !mutating.current) {
           const next = await api.get(runId)
-          if (!stopped && version === generation.current) {
+          if (!stopped && version === generation.current.version) {
             adopt(next)
-            setError('')
+            setError(null)
           }
         }
       } catch (reason) {
-        if (!stopped && version === generation.current) {
-          setError(reason instanceof Error ? reason.message : String(reason))
+        if (!stopped && version === generation.current.version) {
+          setError({ kind: 'update', detail: errorDetail(reason) })
         }
       }
       if (!stopped) {
@@ -91,22 +167,22 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
       return
     }
     mutating.current = true
-    const version = ++generation.current
+    const version = ++generation.current.version
     setBusy(true)
-    setError('')
+    setError(null)
     try {
       const next = await operation()
-      if (version === generation.current) {
+      if (version === generation.current.version) {
         adopt(next)
-        setSelection(next.id)
+        setSelectedRunId(next.id)
       }
     } catch (reason) {
-      if (version === generation.current) {
-        setError(reason instanceof Error ? reason.message : String(reason))
+      if (version === generation.current.version) {
+        setError({ kind: 'update', detail: errorDetail(reason) })
       }
     }
     mutating.current = false
-    if (version === generation.current) {
+    if (version === generation.current.version) {
       setBusy(false)
     }
   }
@@ -114,7 +190,12 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     <div className="space-y-5">
       <div className="flex flex-wrap items-center gap-2 border-b border-border pb-3">
         <h2 className="mr-auto text-sm font-semibold">{t('aiInfra.runs', 'Workspace runs')}</h2>
-        <Button size="sm" variant="ghost" disabled={busy || loading} onClick={() => void list()}>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy || loading || submitting}
+          onClick={() => void list()}
+        >
           <RefreshCw />
           {t('aiInfra.refresh', 'Refresh')}
         </Button>
@@ -122,10 +203,11 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
           <Button
             size="sm"
             variant="outline"
-            disabled={busy || loading}
+            disabled={busy || loading || submitting}
             onClick={() => {
-              setSelection('new')
-              setError('')
+              resetReuse()
+              openFreshEntrySession(workspaceId, api)
+              setError(null)
             }}
           >
             <Plus />
@@ -135,7 +217,13 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
       </div>
       {error && (
         <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">
-          {error}
+          {error.kind === 'list'
+            ? t('aiInfra.listError', 'Could not load workspace runs. {{detail}}', {
+                detail: error.detail
+              })
+            : t('aiInfra.updateError', 'Could not update the run. {{detail}}', {
+                detail: error.detail
+              })}
         </p>
       )}
       {runs.length > 0 && (
@@ -147,7 +235,7 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
             <button
               key={item.id}
               type="button"
-              disabled={busy || loading}
+              disabled={busy || loading || submitting}
               data-current={selection === item.id}
               aria-current={selection === item.id ? 'page' : undefined}
               className={cn(
@@ -155,8 +243,13 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
                 selection === item.id && 'bg-accent'
               )}
               onClick={() => {
-                setSelection(item.id)
-                setError('')
+                if (getEntryWorkspaceState(workspaceId).pendingCreate) {
+                  return
+                }
+                resetReuse()
+                discardEntryDraft(workspaceId)
+                setSelectedRunId(item.id)
+                setError(null)
               }}
             >
               <span className="flex min-w-0 flex-1 flex-col">
@@ -170,23 +263,29 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
           ))}
         </nav>
       )}
-      {loading && !runs.length && (
+      {loading && !runs.length && !draft && (
         <p role="status" className="text-sm text-muted-foreground">
           {t('aiInfra.loading', 'Loading…')}
         </p>
       )}
       {selection === 'new' ? (
-        <AiInfraRunForm
-          workspaceId={workspaceId}
-          busy={busy || loading}
-          onCreate={(input) => act(() => api.create(input))}
-        />
+        <AiInfraRunForm workspaceId={workspaceId} api={api} />
       ) : (
         run && (
           <AiInfraRunDetail
             key={run.id}
             run={run}
-            busy={busy || loading}
+            busy={busy || loading || submitting}
+            reusing={reuse?.runId === run.id && reuse.phase === 'loading'}
+            reuseError={
+              reuse?.runId === run.id && reuse.phase === 'error'
+                ? t(
+                    'aiInfra.reuseError',
+                    'Could not load this run’s setup. Select Reuse setup to try again.'
+                  )
+                : undefined
+            }
+            onReuse={() => void reuseRun(run.id)}
             onDecide={(decision) => void act(() => api.decide(run.id, decision))}
             onAdvance={() => void act(() => api.advance(run.id))}
             onDistillLessons={() => void act(() => api.distillLessons(run.id))}
@@ -222,7 +321,16 @@ export default function AiInfraPage() {
               <p className="break-all font-mono text-xs text-muted-foreground">{path}</p>
             )}
           </div>
-          <Button variant="ghost" size="sm" onClick={close}>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              if (workspaceId && host === 'local') {
+                discardEntryDraft(workspaceId, true)
+              }
+              close()
+            }}
+          >
             <ArrowLeft />
             {t('aiInfra.back', 'Back')}
           </Button>

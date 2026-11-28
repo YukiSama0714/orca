@@ -19,12 +19,18 @@ const experimentLedgerName = 'experiments.tsv'
 export function AiInfraRunDetail({
   run,
   busy,
+  reusing,
+  reuseError,
+  onReuse,
   onDecide,
   onAdvance,
   onDistillLessons
 }: {
   run: AiInfraRun
   busy: boolean
+  reusing?: boolean
+  reuseError?: string
+  onReuse: () => void
   onDecide: (decision: AiInfraDecision) => void
   onAdvance: () => void
   onDistillLessons: () => void
@@ -69,24 +75,36 @@ export function AiInfraRunDetail({
         <p className="break-all font-mono text-xs text-muted-foreground">
           {run.id} · {run.location}
         </p>
-        {(run.hasExperimentLedger || run.canDistillLessons) && (
-          <div className="flex flex-wrap gap-2">
-            {run.hasExperimentLedger && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void open('__run__', experimentLedgerName)}
-              >
-                <FileText />
-                {experimentLedgerName}
-              </Button>
-            )}
-            {run.canDistillLessons && (
-              <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
-                {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
-              </Button>
-            )}
-          </div>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            disabled={busy || reusing}
+            onClick={onReuse}
+          >
+            {t('aiInfra.reuseSetup', 'Reuse setup')}
+          </Button>
+          {run.hasExperimentLedger && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void open('__run__', experimentLedgerName)}
+            >
+              <FileText />
+              {experimentLedgerName}
+            </Button>
+          )}
+          {run.canDistillLessons && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
+              {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
+            </Button>
+          )}
+        </div>
+        {reuseError && (
+          <p role="alert" className="text-sm text-destructive">
+            {reuseError}
+          </p>
         )}
       </header>
       <AiInfraRunProgress run={run} />

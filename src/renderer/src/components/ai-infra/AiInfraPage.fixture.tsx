@@ -1,13 +1,58 @@
 import { defineFixture } from '../../component-fixtures/component-fixture'
 import { AiInfraRunForm } from './AiInfraRunForm'
 import { AiInfraRunDetail } from './AiInfraRunDetail'
+import {
+  discardEntryDraft,
+  openClonedEntrySession,
+  openFreshEntrySession
+} from './ai-infra-entry-draft-store'
 import type { AiInfraRun } from '../../../../shared/ai-infra/workflow'
 
 export const newRun = defineFixture({
   width: 720,
+  setup: () => {
+    discardEntryDraft('fixture-workspace')
+    openFreshEntrySession('fixture-workspace')
+  },
   render: () => (
     <div className="bg-background p-6 text-foreground">
-      <AiInfraRunForm workspaceId="fixture-workspace" busy={false} onCreate={async () => {}} />
+      <AiInfraRunForm workspaceId="fixture-workspace" />
+    </div>
+  )
+})
+
+export const newRunPreflightIssues = defineFixture({
+  width: 720,
+  setup: () => {
+    openClonedEntrySession('fixture-preflight', {
+      template: 'vllm',
+      designRoute: 'strict',
+      opusProvider: 'claude',
+      skipFacts: true,
+      goal: 'Measure the latency cost of long requests in an FCFS queue.',
+      facts: 'Use the vLLM checkout in this workspace.'
+    })
+  },
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunForm
+        workspaceId="fixture-preflight"
+        initialPreflight={{
+          ready: false,
+          checks: [
+            {
+              agent: 'antigravity',
+              model: 'gemini-4-neon',
+              roleIds: ['gemini'],
+              status: 'missing_model'
+            },
+            { agent: 'claude', model: 'opus', roleIds: ['opus'], status: 'ready' },
+            { agent: 'codex', model: 'gpt-6.2-sol', roleIds: ['sol'], status: 'ready' },
+            { agent: 'codex', model: 'gpt-6.2-astra', roleIds: ['astra'], status: 'ready' }
+          ],
+          strictPair: { status: 'invalid', reasonCode: 'invalid_schema' }
+        }}
+      />
     </div>
   )
 })
@@ -76,6 +121,7 @@ export const developmentDecision = defineFixture({
       <AiInfraRunDetail
         run={baseline}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
@@ -121,6 +167,7 @@ export const deliveryDecision = defineFixture({
           ]
         }}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
@@ -175,6 +222,7 @@ export const parallelCandidateChecks = defineFixture({
           ]
         }}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
@@ -217,6 +265,7 @@ export const reviewBudget = defineFixture({
           ]
         }}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
@@ -257,6 +306,7 @@ export const factsDiscussion = defineFixture({
           ]
         }}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
@@ -282,6 +332,7 @@ export const stoppedRun = defineFixture({
           ]
         }}
         busy={false}
+        onReuse={() => {}}
         onAdvance={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
