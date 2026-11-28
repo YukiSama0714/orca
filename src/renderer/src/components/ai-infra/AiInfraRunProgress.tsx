@@ -153,6 +153,14 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
           )
         })}
       </ol>
+      {run.status === 'paused' && (
+        <p role="status" className="text-sm text-status-warning-text">
+          {t(
+            'aiInfra.progress.paused',
+            'Paused. Queued stages will not start until you resume. Any worker already running may finish and will be collected on resume.'
+          )}
+        </p>
+      )}
       {run.gate && (
         <p className="text-sm">
           {t('aiInfra.progress.yourTurn', 'Waiting for you · {{stage}}', {

@@ -288,6 +288,8 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
             onReuse={() => void reuseRun(run.id)}
             onDecide={(decision) => void act(() => api.decide(run.id, decision))}
             onAdvance={() => void act(() => api.advance(run.id))}
+            onPause={() => void act(() => api.pause(run.id))}
+            onResume={() => void act(() => api.resume(run.id))}
             onDistillLessons={() => void act(() => api.distillLessons(run.id))}
           />
         )

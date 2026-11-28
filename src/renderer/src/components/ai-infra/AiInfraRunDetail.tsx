@@ -1,7 +1,7 @@
 import { workflowLabel } from './ai-infra-label'
 import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import { useEffect, useRef, useState } from 'react'
-import { FileText } from 'lucide-react'
+import { FileText, Pause, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useTranslate } from '@/i18n/use-translate'
@@ -24,6 +24,8 @@ export function AiInfraRunDetail({
   onReuse,
   onDecide,
   onAdvance,
+  onPause,
+  onResume,
   onDistillLessons
 }: {
   run: AiInfraRun
@@ -33,6 +35,8 @@ export function AiInfraRunDetail({
   onReuse: () => void
   onDecide: (decision: AiInfraDecision) => void
   onAdvance: () => void
+  onPause: () => void
+  onResume: () => void
   onDistillLessons: () => void
 }) {
   const t = useTranslate()
@@ -68,7 +72,9 @@ export function AiInfraRunDetail({
     <div className="space-y-5">
       <header className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">{workflowLabel(t, run.status)}</Badge>
+          <Badge variant={run.status === 'paused' ? 'warning' : 'secondary'}>
+            {workflowLabel(t, run.status)}
+          </Badge>
           <span className="text-xs text-muted-foreground">{workflowLabel(t, run.phase)}</span>
         </div>
         <h2 className="whitespace-pre-wrap break-words text-lg font-semibold">{run.goal}</h2>
@@ -98,6 +104,18 @@ export function AiInfraRunDetail({
           {run.canDistillLessons && (
             <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
               {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
+            </Button>
+          )}
+          {run.status === 'running' && run.phase !== 'initialize' && (
+            <Button variant="outline" size="sm" type="button" disabled={busy} onClick={onPause}>
+              <Pause />
+              {t('aiInfra.pause', 'Pause')}
+            </Button>
+          )}
+          {run.status === 'paused' && (
+            <Button variant="default" size="sm" type="button" disabled={busy} onClick={onResume}>
+              <Play />
+              {t('aiInfra.resume', 'Resume')}
             </Button>
           )}
         </div>

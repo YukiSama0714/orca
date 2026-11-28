@@ -5,6 +5,8 @@
     "amendmentReason": "Reason for amending the criteria",
     "proposedAmendment": "Proposed amendment",
     "distillLessons": "Distill lessons for future runs",
+    "pause": "Pause",
+    "resume": "Resume",
     "stallLastActivity": "Last known activity",
     "stallAdvice": "Open the worker's live chat to inspect or steer it. If a long benchmark is running, you can keep waiting.",
     "chatUnpublished": "This isolated attempt has no published transcript.",
@@ -42,7 +44,8 @@
       "unreached": "Not reached",
       "yourTurn": "Waiting for you · {{stage}}",
       "usageLimit": "Waiting for provider quota",
-      "receipt": "Waiting for completion receipt"
+      "receipt": "Waiting for completion receipt",
+      "paused": "Paused. Queued stages will not start until you resume. Any worker already running may finish and will be collected on resume."
     },
     "providerLimit": "The provider reported a usage limit.",
     "awaitReceipt": "The native turn ended. Waiting for the worker completion receipt.",
@@ -152,6 +155,7 @@
       "supplement": "Additional evidence",
       "ready": "Queued",
       "running": "Running",
+      "paused": "Paused",
       "sealed": "Sealed",
       "rejected": "Returned",
       "awaiting_decision": "Awaiting your decision",

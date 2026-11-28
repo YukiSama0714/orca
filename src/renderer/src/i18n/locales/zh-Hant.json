@@ -5,6 +5,8 @@
     "amendmentReason": "修訂驗收口徑的理由",
     "proposedAmendment": "建議的口徑修訂",
     "distillLessons": "為後續執行提煉經驗",
+    "pause": "暫停",
+    "resume": "繼續",
     "stallLastActivity": "最近一次已知活動",
     "stallAdvice": "開啟執行者的即時對話查看或引導。如果長時間基準實驗仍在執行，可以繼續等待。",
     "chatUnpublished": "此次隔離嘗試尚無已發佈的對話。",
@@ -42,7 +44,8 @@
       "unreached": "未到達",
       "yourTurn": "等待你操作 · {{stage}}",
       "usageLimit": "等待模型配額恢復",
-      "receipt": "等待 Agent 完成回執"
+      "receipt": "等待 Agent 完成回執",
+      "paused": "已暫停。繼續執行後才會派發佇列中的階段。已在執行的工作者可以完成任務，回執將在繼續後收取。"
     },
     "providerLimit": "模型供應方回報了用量限制。",
     "awaitReceipt": "原生會話的本回合已結束，正在等待 Worker 的完成回執。",
@@ -152,6 +155,7 @@
       "supplement": "補充證據",
       "ready": "待派發",
       "running": "執行中",
+      "paused": "已暫停",
       "sealed": "已封存",
       "rejected": "已退回",
       "awaiting_decision": "等待你決定",

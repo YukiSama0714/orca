@@ -31,6 +31,7 @@ const workflowLabels: Record<string, string> = {
   supplement: 'Additional evidence',
   ready: 'Queued',
   running: 'Running',
+  paused: 'Paused',
   sealed: 'Sealed',
   rejected: 'Returned',
   awaiting_decision: 'Awaiting your decision',

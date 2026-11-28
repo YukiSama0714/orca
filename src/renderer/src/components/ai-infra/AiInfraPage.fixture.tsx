@@ -123,6 +123,8 @@ export const developmentDecision = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />
@@ -169,6 +171,8 @@ export const deliveryDecision = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />
@@ -224,6 +228,50 @@ export const parallelCandidateChecks = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
+        onDecide={() => {}}
+        onDistillLessons={() => {}}
+      />
+    </div>
+  )
+})
+
+export const pausedRun = defineFixture({
+  width: 720,
+  render: () => (
+    <div className="bg-background p-6 text-foreground">
+      <AiInfraRunDetail
+        run={{
+          id: 'paused-research',
+          workspaceId: baseline.workspaceId,
+          goal: baseline.goal,
+          location: baseline.location,
+          updatedAt: baseline.updatedAt,
+          phase: 'research',
+          status: 'paused',
+          stages: [
+            {
+              id: 's001-research_codebase',
+              role: 'research_codebase',
+              model: 'gpt-6.2-sol',
+              status: 'running',
+              artifacts: []
+            },
+            {
+              id: 's002-research_external',
+              role: 'research_external',
+              model: 'gemini-4-neon',
+              status: 'ready',
+              artifacts: []
+            }
+          ]
+        }}
+        busy={false}
+        onReuse={() => {}}
+        onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />
@@ -267,6 +315,8 @@ export const reviewBudget = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />
@@ -308,6 +358,8 @@ export const factsDiscussion = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />
@@ -334,6 +386,8 @@ export const stoppedRun = defineFixture({
         busy={false}
         onReuse={() => {}}
         onAdvance={() => {}}
+        onPause={() => {}}
+        onResume={() => {}}
         onDecide={() => {}}
         onDistillLessons={() => {}}
       />

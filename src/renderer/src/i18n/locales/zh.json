@@ -5,6 +5,8 @@
     "amendmentReason": "修订验收口径的理由",
     "proposedAmendment": "建议的口径修订",
     "distillLessons": "为后续运行提炼经验",
+    "pause": "暂停",
+    "resume": "继续",
     "stallLastActivity": "最近一次已知活动",
     "stallAdvice": "打开执行者的实时会话查看或引导。如果长时间基准实验仍在运行，可以继续等待。",
     "chatUnpublished": "此次隔离尝试尚无已发布的对话。",
@@ -42,7 +44,8 @@
       "unreached": "未到达",
       "yourTurn": "等待你操作 · {{stage}}",
       "usageLimit": "等待模型配额恢复",
-      "receipt": "等待 Agent 完成回执"
+      "receipt": "等待 Agent 完成回执",
+      "paused": "已暂停。继续运行后才会派发队列中的阶段。已在运行的工作者可以完成任务，回执将在继续后收取。"
     },
     "providerLimit": "模型提供方返回了用量限制。",
     "awaitReceipt": "原生会话的本回合已结束，正在等待 Worker 的完成回执。",
@@ -152,6 +155,7 @@
       "supplement": "补充证据",
       "ready": "待派发",
       "running": "运行中",
+      "paused": "已暂停",
       "sealed": "已封存",
       "rejected": "已退回",
       "awaiting_decision": "等待你决定",
