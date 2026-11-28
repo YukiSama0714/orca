@@ -5,10 +5,11 @@ import re
 import subprocess
 from pathlib import Path
 
+import evidence
 import review_verdict
 from admission import require, safe_file
 from evidence import MANIFEST
-from stage_catalog import BASELINE_KINDS, BUSINESS_REVIEWS, META_REVIEW_PARENTS, REVIEWED, ROLES
+from stage_catalog import BASELINE_KINDS, BUSINESS_REVIEWS, META_REVIEW_PARENTS, REVIEWED, ROLES, SMOKE_REVIEWERS
 
 
 def git(path, *args):
@@ -148,6 +149,26 @@ def validate(spec, work, done, store):
         rationale = hand.get("rationale")
         require(isinstance(rationale, str) and rationale.strip() and len(rationale) <= 4000,
                 "arbitration rationale must be nonblank and at most 4000 characters")
+        if spec.get("arbiter_pick_graft"):
+            base = hand.get("base_proposal")
+            if preferred == "hybrid":
+                require(base in ("proposal_a", "proposal_b"), "hybrid arbitration needs a base_proposal slot")
+                non_base = "adopted_from_b" if base == "proposal_a" else "adopted_from_a"
+                require(1 <= len(hand[non_base]) <= 2, "hybrid arbitration needs one or two non-base grafts")
+            else:
+                require(base is None or base == preferred, "base_proposal must match the preferred slot")
+                non_base = "adopted_from_b" if preferred == "proposal_a" else "adopted_from_a"
+                require(hand[non_base] == [], "single-slot arbitration cannot adopt non-base points")
+            rejected = hand.get("rejected_points")
+            require(isinstance(rejected, list) and len(rejected) <= 12,
+                    "rejected_points must list up to 12 rejected ideas")
+            for point in rejected:
+                require(isinstance(point, dict) and point.get("proposal") in ("proposal_a", "proposal_b", "both"),
+                        "rejected point must specify its proposal slot")
+                for field, limit in (("idea", 400), ("reason", 600)):
+                    value = point.get(field)
+                    require(isinstance(value, str) and value.strip() and len(value) <= limit,
+                            f"rejected point needs nonblank {field} of at most {limit} characters")
     if kind == "baseline_analysis":
         refs = spec["parents"]
         baseline, _ = parent("baseline")
@@ -184,9 +205,16 @@ def validate(spec, work, done, store):
     if kind in REVIEWED:
         key = REVIEWED[kind]
         submitted, _ = parent(key)
+        require_basis = spec.get("review_proof_basis", False)
+        entries, commands = {}, None
+        if require_basis and ((work / MANIFEST).exists() or (work / MANIFEST).is_symlink()):
+            entries = evidence.items_from_bytes(safe_file(work, MANIFEST).read_bytes(), evidence.contract(spec))
+            if kind in SMOKE_REVIEWERS and "reviewer-smoke" in entries:
+                commands = {"reviewer-smoke": evidence.observed_smoke_commands(work, entries["reviewer-smoke"])}
         addition = review_verdict.validate_review_delivery(
             hand, spec["parents"][key]["sha256"], previous_states("previous_" + kind),
             submitted["done"]["session"], done["session"],
+            require_basis=require_basis, evidence_ids=entries, evidence_commands=commands,
         )
     if kind in ("design", "implementation"):
         key = "previous_design_review" if kind == "design" else "previous_code_review"

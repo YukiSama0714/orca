@@ -36,13 +36,44 @@ def check_author_responses(handoff, history):
         text_fields(row, ("response",))
 
 
-def blocker_states(handoff, previous):
+def check_finding_proof(row, evidence_ids, evidence_commands):
+    key, basis = row["id"], row.get("basis")
+    if row["severity"] == "blocker":
+        need(basis != "unverified", "unverified findings cannot be blockers; verify by execution or downgrade to suggestion")
+        need(basis in ("executed", "static_contradiction"), key + " needs an executed or static_contradiction basis")
+    elif "basis" in row:
+        need(basis in ("executed", "static_contradiction", "unverified"), key + " has invalid basis")
+    if basis not in ("executed", "static_contradiction"):
+        need("proof" not in row, key + " cannot include proof without a verified basis")
+        return
+    proof = row.get("proof")
+    need(isinstance(proof, dict), key + " needs a structured proof object")
+    fields = (("command", 500), ("observed", 1500)) if basis == "executed" else (
+        ("location", 300), ("contradiction", 1500)
+    )
+    for name, limit in fields:
+        value = proof.get(name)
+        need(isinstance(value, str) and value.strip() and len(value) <= limit,
+             f"{key} proof needs nonblank {name} of at most {limit} characters")
+    if basis == "executed":
+        rc, ident = proof.get("exit_code"), proof.get("evidence_id")
+        need(type(rc) is int, key + " executed proof needs an integer exit_code")
+        need(isinstance(ident, str) and ident.strip() and (evidence_ids is None or ident in evidence_ids),
+             key + " executed proof must reference a frozen evidence_id in this package")
+        if evidence_commands is not None and ident in evidence_commands:
+            need((proof["command"], rc) in evidence_commands[ident],
+                 key + " executed proof does not match an observed command/rc in frozen evidence")
+
+
+def blocker_states(handoff, previous, *, require_basis=False, evidence_ids=None, evidence_commands=None):
     findings = indexed(handoff.get("findings"), "findings")
     current = set()
     for key, row in findings.items():
         need(row.get("severity") in ("blocker", "suggestion"), key + " needs blocker or suggestion severity")
         need(row.get("status", "open") == "open", key + " must be current in findings")
         text_fields(row, ("trigger", "consequence", "recheck"))
+        if require_basis:
+            check_finding_proof(row, evidence_ids, evidence_commands)
         if row["severity"] == "blocker":
             current.add(key)
         else:
@@ -73,12 +104,14 @@ def validate_proposed_amendment(handoff):
          "proposed_amendment must be nonblank and at most 4000 characters")
 
 
-def validate_review_delivery(handoff, subject_sha, previous_states, author_session, reviewer_session):
+def validate_review_delivery(handoff, subject_sha, previous_states, author_session, reviewer_session, *,
+                             require_basis=False, evidence_ids=None, evidence_commands=None):
     need(reviewer_session != author_session, "reviewer is the author")
     need(handoff.get("subject_sha256") == subject_sha, "review targets a different version")
     need(handoff.get("verdict") in ("approved", "changes_requested"), "invalid review verdict")
     validate_proposed_amendment(handoff)
     return {
         "decision": {key: handoff[key] for key in ("subject_sha256", "verdict")},
-        "blocker_states": blocker_states(handoff, previous_states),
+        "blocker_states": blocker_states(handoff, previous_states, require_basis=require_basis,
+                                         evidence_ids=evidence_ids, evidence_commands=evidence_commands),
     }

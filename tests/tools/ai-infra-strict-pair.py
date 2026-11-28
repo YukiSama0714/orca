@@ -182,6 +182,8 @@ class StrictBoundary(unittest.TestCase):
                 task, dispatch = "task-" + stage, "dispatch-" + stage
                 if command in ("worker-start", "send"):
                     calls.append((command, argv))
+                    self.assertFalse((job / "references").exists())
+                    self.assertFalse((job / "inputs/references").exists())
                     flag = "--spec-file" if command == "worker-start" else "--body-file"
                     self.assertEqual(
                         argv[argv.index(flag) + 1], str(job / "prompt.txt")
@@ -270,6 +272,7 @@ class StrictBoundary(unittest.TestCase):
                 immutable(job / "AGENTS.md", workflow)
                 immutable(job / "CLAUDE.md", b"@AGENTS.md\n")
                 immutable(job / "unexpected.txt", b"do not send")
+                immutable(job / "references/arbiter-graft-guide.md", b"private arbitration rubric")
                 immutable(job / "prompt", ("Work inside " + str(job)).encode())
                 save(
                     control / "mounts" / (stage + ".json"),

@@ -130,7 +130,22 @@ LEGACY_CAPABILITIES = {
     'parallel_research': ('research-codebase', 'research-external'),
 }
 CAPABILITIES = sorted((*LEGACY_CAPABILITIES, 'baseline_analysis_followup', 'direct_g3_on_clean_pass',
-                       'direct_scout_metrics', 'optional_text_evidence', 'single_workflow_copy'))
+                       'direct_scout_metrics', 'optional_text_evidence', 'single_workflow_copy',
+                       'reference_guides', 'review_proof_basis', 'experiment_ledger', 'arbiter_pick_graft'))
+
+ALL_REFERENCES = ('benchmark-checklist.md', 'review-evidence-guide.md', 'arbiter-graft-guide.md')
+STAGE_REFERENCES = {
+    'metrics': ('benchmark-checklist.md',),
+    'plan': ('benchmark-checklist.md',),
+    'review': ('benchmark-checklist.md', 'review-evidence-guide.md'),
+    'baseline_analysis': ('benchmark-checklist.md',),
+    'design': ('benchmark-checklist.md',),
+    'design_review': ('benchmark-checklist.md', 'review-evidence-guide.md'),
+    'code_review': ('review-evidence-guide.md',),
+    'candidate_verification': ('benchmark-checklist.md',),
+    'deadlock_triage': ('review-evidence-guide.md',),
+    'design_arbiter': ('arbiter-graft-guide.md',),
+}
 
 
 def has_capability(lock_data, name):

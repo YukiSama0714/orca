@@ -11,6 +11,7 @@ import tempfile
 
 import evidence
 import dispatch_lineage
+from materials import immutable
 import review_verdict
 from stage_catalog import (
     BASELINE_KINDS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
@@ -63,28 +64,37 @@ def publish(temp, target):
     return True
 
 
-def init(store, run, goal, workflow, execution_target=None):
+def init(store, run, goal, workflow, execution_target=None, *, restore_missing=False):
     identity(run)
     store.mkdir(parents=True, exist_ok=True)
     anchor = store/"anchor"
     contents = goal.read_bytes()
     require(isinstance(workflow, bytes) and bool(workflow.strip()), "invalid workflow rules")
     record = dict(run=run, goal_sha256=digest(contents), workflow_version="1.9", workflow_sha256=digest(workflow))
+    files = {"goal.md": contents, "workflow.md": workflow}
     if execution_target is not None:
         record["execution_target_sha256"] = digest(execution_target)
+        files["execution-target.json"] = execution_target
+    files["anchor.json"] = encode(record)
     with tempfile.TemporaryDirectory(dir=store, prefix=".init-") as tmp:
         new = Path(tmp)/"anchor"
         new.mkdir()
-        (new/"goal.md").write_bytes(contents)
-        (new/"workflow.md").write_bytes(workflow)
-        if execution_target is not None:
-            (new/"execution-target.json").write_bytes(execution_target)
-        (new/"anchor.json").write_bytes(encode(record))
-        publish(new, anchor)
-    require(read(anchor/"anchor.json") == record and (anchor/"goal.md").read_bytes() == contents, "store already bound to a different goal/run")
-    require(safe_file(anchor,"workflow.md").read_bytes()==workflow,"frozen workflow rules changed")
-    if execution_target is not None:
-        require(safe_file(anchor,"execution-target.json").read_bytes()==execution_target,"frozen SSH target changed")
+        for name, raw in files.items():
+            (new/name).write_bytes(raw)
+        if not publish(new, anchor):
+            require(not anchor.is_symlink(), "store anchor cannot be a symlink")
+            missing = []
+            for name, raw in files.items():
+                path = anchor/name
+                if restore_missing and not (path.exists() or path.is_symlink()):
+                    missing.append(name)
+                    continue
+                existing = safe_file(store, "anchor/"+name).read_bytes()
+                matches = json.loads(existing) == record if name == "anchor.json" else existing == raw
+                require(matches, "store already bound to a different goal/run" if name in ("anchor.json", "goal.md")
+                        else "frozen workflow rules changed" if name == "workflow.md" else "frozen SSH target changed")
+            for name in missing:
+                immutable(anchor/name, files[name])
     (store/"stages").mkdir(exist_ok=True)
     return record
 
@@ -294,8 +304,13 @@ def freeze(store, spec, work, done, *, stage_validator=None):
             if kind == "review":
                 plan = spec["parents"]["plan"]
                 author = read(safe_file(store/"stages"/plan["stage"], "receipt.json"))["done"]["session"]
+                require_basis = spec.get("review_proof_basis", False)
+                commands = None
+                if require_basis and "reviewer-smoke" in entries:
+                    commands = {"reviewer-smoke": evidence.observed_smoke_commands(new/"files", entries["reviewer-smoke"])}
                 record.update(review_verdict.validate_review_delivery(
                     handoff, plan["sha256"], states, author, done["session"],
+                    require_basis=require_basis, evidence_ids=entries, evidence_commands=commands,
                 ))
             elif previous:
                 review_verdict.check_author_responses(handoff, states)

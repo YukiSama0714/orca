@@ -14,6 +14,8 @@ import { AiInfraDecisionHistory } from './AiInfraDecisionHistory'
 import { AiInfraStageWait } from './AiInfraStageWait'
 import { AiInfraRunProgress, aiInfraStageAnchor } from './AiInfraRunProgress'
 
+const experimentLedgerName = 'experiments.tsv'
+
 export function AiInfraRunDetail({
   run,
   busy,
@@ -67,10 +69,24 @@ export function AiInfraRunDetail({
         <p className="break-all font-mono text-xs text-muted-foreground">
           {run.id} · {run.location}
         </p>
-        {run.canDistillLessons && (
-          <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
-            {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
-          </Button>
+        {(run.hasExperimentLedger || run.canDistillLessons) && (
+          <div className="flex flex-wrap gap-2">
+            {run.hasExperimentLedger && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void open('__run__', experimentLedgerName)}
+              >
+                <FileText />
+                {experimentLedgerName}
+              </Button>
+            )}
+            {run.canDistillLessons && (
+              <Button variant="outline" size="sm" disabled={busy} onClick={onDistillLessons}>
+                {t('aiInfra.distillLessons', 'Distill lessons for future runs')}
+              </Button>
+            )}
+          </div>
         )}
       </header>
       <AiInfraRunProgress run={run} />

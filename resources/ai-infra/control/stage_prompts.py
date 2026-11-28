@@ -55,10 +55,13 @@ def render_stage_prompt(job, spec, data, *, repair, remote, fix):
             action += (f' 本轮在指定 SSH 主机验证 {script}。'
                        '在任务目录运行 python3 -B remote_experiment.py smoke --mode smoke --task 本任务Task --dispatch 本任务Dispatch。'
                        '保留 out/remote-smoke.json 和 out/remote-smoke-execution.json，'
-                       '在本阶段证明中写实际命令、退出码和检查项。'
-                       '审核无法烟测可据实退回。' if not repair else
+                       '在本阶段证明中写实际命令、退出码和检查项。' if not repair else
                        ' 对已有合格烟测，复用 prior-delivery 的 remote-smoke.json 与 remote-smoke-execution.json；'
                        '若确需新烟测，使用当前身份和远端 smoke 命令。')
+            if not repair and not spec.get('review_proof_basis'):
+                action += '审核无法烟测可据实退回。'
+    if kind in SMOKE_REVIEWERS and spec.get('review_proof_basis'):
+        action += '\n烟测环境不可用且无已证实的阻断项时，用 smoke_unavailable、operational_reason 和 not_run 烟测日志提交技术补件。'
     proof = ('没有随包证据时可省略 evidence.json。' if MANIFEST not in spec['files']
              else '按 assignment.json 提交证据清单。')
     if not spec['evidence_required'] and MANIFEST in spec['files']:

@@ -8,11 +8,13 @@ Orca_plus AI Infra · 基线阶段
 
 选定题目、冻结目标与事实、调研与指标交付。任务有 inputs/reuse 时另读模板脚本和来源说明。
 
-若收到 `inputs/arbiter/report.md`，用 `inputs/arbiter-unblinding.json` 对照两份草稿，落实裁决的采纳项。G2 退回重做基线时，阅读 `inputs/decisions.json` 的 `replan_baseline` 用户备注、上一轮测量和随单分析，修订 `report.md` 与 `bench.py`，再提交独立审核。
+若收到裁决，读 `inputs/arbiter/handoff.json`、`inputs/arbiter/report.md` 和 `inputs/arbiter-unblinding.json`，对照两份草稿落实裁决的基准槽位与采纳项。G2 退回重做基线时，阅读 `inputs/decisions.json` 的 `replan_baseline` 用户备注、上一轮测量和随单分析，修订 `report.md` 与 `bench.py`，再提交独立审核。
 
 ## 本轮职责
 
 检查候选脚本的当前源码、工作负载、计时边界和输出契约。能复用时从受控副本开始，写清沿用项、修改、适用条件和当前脚本摘要；不匹配就围绕当前目标设计。正常设计任务中，无论脚本是否改动，都提交本轮方案，在自己的新目录运行 smoke 和旧输出拒写检查。报告列出可直接执行的 smoke、full 命令，显式传入 `--facts`、`--mode`、`--out NEWFILE`、`--run`、`--task`、`--dispatch`。设计阶段的正式测量预算为零。
+
+若收到 `inputs/references/benchmark-checklist.md`，按指南检查对照调优、错误计数、复现条件和工作是否实际执行。FCFS 保留固定六格协议。
 
 ## 交付
 

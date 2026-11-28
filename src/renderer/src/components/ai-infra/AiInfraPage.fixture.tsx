@@ -99,6 +99,7 @@ export const deliveryDecision = defineFixture({
         run={{
           ...baseline,
           phase: 'G3',
+          hasExperimentLedger: true,
           gate: {
             id: 'G3',
             token: 'fixture-g3',

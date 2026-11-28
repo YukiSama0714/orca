@@ -54,6 +54,7 @@ export const aiInfraRun = lazyZodSchema(() =>
     location: z.string(),
     error: z.string().optional(),
     canDistillLessons: z.boolean().optional(),
+    hasExperimentLedger: z.boolean().optional(),
     gate: z
       .object({
         id: z.string(),

@@ -19,6 +19,7 @@ from native_driver import activity_ms
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import safe_file
 from development import git, commit, checkout
+from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_bytes, record_entry
 from stage_catalog import (
     BUSINESS_REVIEWS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
     MODELS, ROLES, has_capability, model_route,
@@ -29,6 +30,11 @@ from task_inputs import (
     sealed_file, sealed_receipt, stage_by_id,
 )
 from workspace_lessons import can_distill_lessons, needs_lesson_review, record_lessons
+
+LEDGER_STAGES = {
+    "baseline_analysis": "baseline_analysis", "implementation": "candidate",
+    "code_review": "code_review", "candidate_verification": "verification", "assessment": "assessment",
+}
 
 
 def now():
@@ -129,7 +135,8 @@ def create(root, req):
     immutable(origin / "goal.md", req["goal"].encode())
     p = Pilot(root)
     prior_lock = p.control / "input-lock.json"
-    previous = load(prior_lock)["meta"] if prior_lock.is_file() else None
+    previous = (load(safe_file(root, "control/input-lock.json"))["meta"]
+                if prior_lock.exists() or prior_lock.is_symlink() else None)
     converse = (
         previous.get("factsConversation", False) if previous is not None
         else not (origin / "facts/BRIEF.md").is_file()
@@ -419,6 +426,9 @@ def clean_delivery(root, state, lock, review, verified):
         ])
     content = ("\n".join(lines) + "\n").encode()
     immutable(root / "comparisons" / (verified["id"] + "-delivery.md"), content)
+    if has_capability(lock, "experiment_ledger"):
+        record_entry(state, dict(ts=now(), stage=verified["id"], kind="clean_delivery", commit=candidate[:12],
+                                 verdict="ready_for_g3", summary=summary, evidence=f"{verified['id']}/delivery-summary.md"))
     verified["deliverySummarySha"] = digest(content)
     if "delivery-summary.md" not in verified["artifacts"]:
         verified["artifacts"].append("delivery-summary.md")
@@ -561,7 +571,8 @@ def finish_phase(root, state, rows, *, lock=None):
         )
     elif kind in ("replication", "supplement"):
         if kind == "replication":
-            base = receipt(latest(state, "baseline")).get("remote_execution")
+            baseline = latest(state, "baseline")
+            base = receipt(baseline).get("remote_execution")
             replica = receipt(row).get("remote_execution")
             if base or replica:
                 keys = (
@@ -580,37 +591,54 @@ def finish_phase(root, state, rows, *, lock=None):
                     and all(base.get(k) == replica.get(k) for k in keys),
                     "Remote environments differ between runs",
                 )
-            from comparison import compare
+            from comparison import compare, comparison_observations, summarize_comparison
 
+            ledger_enabled = has_capability(lock, "experiment_ledger")
+            baseline_commit = ""
             if state["template"] == "fcfs":
                 sys.path.insert(0, str(BUNDLE / "experiments/fcfs"))
                 from reconcile import reconcile
                 from check_raw import verify
 
                 store = root / "control/store"
-                report = reconcile(store, latest(state, "baseline")["id"], row["id"])
+                report = reconcile(store, baseline["id"], row["id"])
                 report["raw_checks"] = [
                     verify(store, root / "origin/facts", s["id"])
-                    for s in (latest(state, "baseline"), row)
+                    for s in (baseline, row)
                 ]
                 content = encoded(report)
                 immutable(root / "comparisons" / (row["id"] + ".json"), content)
                 row["fcfsSha"] = digest(content)
                 if "fcfs-comparison.json" not in row["artifacts"]:
                     row["artifacts"].append("fcfs-comparison.json")
-                summary = (
-                    f"# FCFS baseline and independent replication\n\n{report['pairs_per_run']} measured pairs per run. "
+                comparison_summary = (
+                    f"{report['pairs_per_run']} measured pairs per run. "
                     f"{report['benefiting_large_positions']} large-queue positions met the template's benefit screen. "
                     f"Small-queue guards met: {report['all_small_guards_met']}. "
-                    f"Maximum relative difference: {report['worst_large_relative_difference']:.2%}.\n\n"
+                    f"Maximum relative difference: {report['worst_large_relative_difference']:.2%}."
+                )
+                summary = (
+                    f"# FCFS baseline and independent replication\n\n{comparison_summary}\n\n"
                     "Compare the frozen user criteria before the investment decision. Full data: fcfs-comparison.json.\n"
                 ).encode()
+                if ledger_enabled:
+                    provenance = safe_file(root, "origin/facts/provenance.json").read_bytes()
+                    require(digest(provenance) == lock["facts"]["provenance.json"], "FCFS provenance changed")
+                    baseline_commit = json.loads(provenance)["commit"][:12]
             else:
-                summary = compare(Pilot(root), latest(state, "baseline"), row)
+                pilot = Pilot(root)
+                observations = comparison_observations(pilot, baseline, row)
+                summary = compare(pilot, baseline, row, observations=observations)
+                if ledger_enabled:
+                    comparison_summary = summarize_comparison(pilot, baseline, row, observations=observations)
             immutable(root / "comparisons" / (row["id"] + ".md"), summary)
             row["summarySha"] = digest(summary)
             if "baseline-comparison.md" not in row["artifacts"]:
                 row["artifacts"].append("baseline-comparison.md")
+            if ledger_enabled:
+                record_entry(state, dict(ts=now(), stage=row["id"], kind="baseline", commit=baseline_commit,
+                                         verdict="reconciled", summary=comparison_summary,
+                                         evidence=f"{row['id']}/baseline-comparison.md"))
             if has_capability(lock, "baseline_analysis"):
                 moving(state, "baseline_analysis")
                 enqueue(state, "baseline_analysis", parents(
@@ -844,6 +872,10 @@ def decide(root, state, req):
         elif choice == "revise":
             revise(state, "implementation", review, **verification_feedback(state, review), **feedback)
     immutable(receipt_path, encoded(d))
+    if g["id"] in ("G1", "G2", "G3", "review_budget") and has_capability(Pilot(root).lock(), "experiment_ledger"):
+        record_entry(state, dict(ts=d["at"], stage=d["token"], kind=f"gate:{g['id']}", commit=d.get("commit", "")[:12],
+                                 verdict=choice, summary=d["note"] or d.get("criteria", ""),
+                                 evidence=f"decisions/{d['token']}.json"))
 
 
 def stall_ms(key, default):
@@ -873,6 +905,34 @@ def pending_wait(lock, row, pending):
 def active_stages(state):
     return [row for row in state["stages"] if row["status"] in ("ready", "running")
             and (state["phase"] != "meta_review" or row["role"] == "meta_review")]
+
+
+def stage_ledger_entry(root, state, row, canonical, ts):
+    kind = LEDGER_STAGES[row["role"]]
+    hand = json.loads(sealed_file(root, row, canonical, "handoff.json"))
+    evidence = "report.md"
+    if kind == "baseline_analysis":
+        candidate = ""
+        verdict, summary = f"{hand['reproducibility']}:{hand['recommendation']}", hand["summary"]
+    elif kind == "assessment":
+        parent = stage_by_id(state, row["parents"]["candidate"])
+        candidate = json.loads(sealed_file(root, parent, sealed_receipt(root, parent), "handoff.json"))["candidate_sha"]
+        verdict, summary = "assessed", "candidate assessment sealed"
+    else:
+        candidate = hand["candidate_sha"]
+        if kind == "candidate":
+            verdict, summary, evidence = "submitted", "candidate patch sealed", "candidate.patch"
+        elif kind == "code_review":
+            blockers = sorted(key for key, status in canonical["blocker_states"].items() if status == "open")
+            verdict = f"changes_requested ({len(blockers)} blockers)" if blockers else "approved"
+            summary = ",".join(blockers) if blockers else "no blockers"
+        else:
+            results = hand["criterion_results"]
+            met = sum(result["status"] == "met" for result in results)
+            verdict = f"{hand['verdict']} ({met}/{len(results)} met)"
+            summary = ",".join(f"{r['id']}:{r['status']}" for r in results)
+    return dict(ts=ts, stage=row["id"], kind=kind, commit=candidate[:12], verdict=verdict,
+                summary=summary, evidence=f"{row['id']}/{evidence}")
 
 
 def advance(root, state, recover):
@@ -951,8 +1011,12 @@ def advance(root, state, recover):
             else:
                 row.pop("wait", None)
             continue
+        canonical = sealed_receipt(root, {**row, "sha256": receipt["sha256"]})
+        ledger = None
+        if row["role"] in LEDGER_STAGES and has_capability(lock, "experiment_ledger"):
+            entry = stage_ledger_entry(root, state, row, canonical, now())
+            ledger = prepare_entry(state, entry, extra_identities=(canonical["done"]["session"],))
         row.pop("wait", None)
-        canonical = load(package(root, row) / "receipt.json")
         row.update(
             status="sealed",
             artifacts=sorted(canonical["files"]),
@@ -961,6 +1025,8 @@ def advance(root, state, recover):
             provider=canonical["done"].get("provider", row["provider"]),
             **({"resolvedModel": canonical["done"]["resolvedModel"]} if "resolvedModel" in canonical["done"] else {}),
         )
+        if ledger is not None:
+            commit_prepared_entry(state, *ledger)
     if not active_stages(state):
         finish_phase(root, state, [row for row in active if row["status"] == "sealed"], lock=lock)
 
@@ -1018,12 +1084,15 @@ def shown(root, state):
     ]
     lock = Pilot(root).lock() if needs_lesson_review(state) else None
     visible["canDistillLessons"] = can_distill_lessons(state, lock)
+    visible["hasExperimentLedger"] = bool(state.get("ledgerSha"))
     return visible
 
 
 def artifact(root, state, req):
-    row = stage_by_id(state, req["stageId"])
     name = req["name"]
+    if req["stageId"] == "__run__" and name == "experiments.tsv":
+        return {"text": read_ledger_bytes(state, max_bytes=4 * 1024 * 1024).decode("utf-8")}
+    row = stage_by_id(state, req["stageId"])
     allowed = next(r for r in shown(root, state)["stages"] if r["id"] == row["id"])[
         "artifacts"
     ]

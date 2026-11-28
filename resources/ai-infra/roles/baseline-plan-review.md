@@ -14,7 +14,7 @@ Orca_plus AI Infra · 基线阶段
 
 ## 交付
 
-提交 report.md、独立的 smoke-log.json、handoff.json 及 evidence.json，登记 reviewer-smoke。批准须绑定现行计划摘要，并能查到成功命令和退出码。对确实无法跑通的方案可退回，记录真实失败或未执行原因。
+提交 report.md、独立的 smoke-log.json、handoff.json 及 evidence.json，登记 reviewer-smoke。批准须绑定现行计划摘要，并能查到成功命令和退出码。若任务书启用 `review_proof_basis`，按 `inputs/references/review-evidence-guide.md` 填写阻断证明，按烟测中断流程处理环境故障。
 
 ## 裁决格式
 

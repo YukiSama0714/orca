@@ -28,7 +28,7 @@ def measurements(raw):
     return rows
 
 
-def compare(pilot, baseline, replication):
+def comparison_observations(pilot, baseline, replication):
     packets = []
     for row in (baseline, replication):
         folder = pilot.store / "stages" / row["id"]
@@ -40,7 +40,27 @@ def compare(pilot, baseline, replication):
             digest(data) == record["files"]["results.json"], "raw measurement changed"
         )
         packets.append(measurements(json.loads(data)))
-    left, right = packets
+    return tuple(packets)
+
+
+def summarize_comparison(pilot, baseline, replication, *, observations=None):
+    left, right = comparison_observations(pilot, baseline, replication) if observations is None else observations
+    matched = left.keys() & right.keys()
+    if not matched:
+        return "no comparable observations"
+    paired = [abs(right[key] - left[key]) / abs(left[key]) for key in matched if left[key] != 0]
+    if not paired:
+        return f"{len(matched)} matched observations; relative change unavailable (zero baseline)"
+    summary = f"{len(matched)} matched observations; max relative delta {max(paired):.2%}"
+    if zero := len(matched) - len(paired):
+        summary += f"; {zero} zero-baseline observations excluded"
+    if missing := len(left.keys() ^ right.keys()):
+        summary += f"; {missing} observations missing a peer"
+    return summary
+
+
+def compare(pilot, baseline, replication, *, observations=None):
+    left, right = comparison_observations(pilot, baseline, replication) if observations is None else observations
     lines = [
         "# Baseline and independent replication",
         "",

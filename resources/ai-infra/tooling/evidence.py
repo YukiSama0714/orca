@@ -146,28 +146,36 @@ def check_run_checksums(root, items, files):
         checked.add(name)
     need(raw in checked, "checksum list does not cover raw results: "+raw)
 
-def check_smoke(root, item, verdict):
-    log=json.loads((root/item["path"]).read_bytes())
-    need(isinstance(log,dict), "reviewer smoke must be a JSON record")
-    expected=(verdict=="approved")
-    # The first form is for new runs; the command list also accepts the original S04 format.
+def _smoke_command_pairs(log) -> tuple[tuple[str, int], ...]:
     commands = log.get("commands", [])
     need(isinstance(commands,list), "invalid reviewer smoke list")
     compact=log.get("status") in ("passed","failed")
     if compact:
         commands=[log]
-    def observed(command):
-        value=command.get("command")
-        return isinstance(value,str) and bool(value.strip()) and type(command.get("rc")) is int
+    pairs = []
     for cmd in commands:
-        if not isinstance(cmd,dict) or not observed(cmd):
+        if not isinstance(cmd,dict):
             continue
-        if not re.search(r'--mode(?:=|\s+)smoke(?:\s|$)',cmd["command"]):
+        command, rc = cmd.get("command"), cmd.get("rc")
+        if not isinstance(command, str) or not command.strip() or type(rc) is not int:
             continue
-        if compact and (cmd["status"]=="passed")!=(cmd["rc"]==0):
+        if not re.search(r'--mode(?:=|\s+)smoke(?:\s|$)', command):
             continue
-        if cmd["rc"]==0 or not expected:
-            return
+        if not compact or (log["status"] == "passed") == (rc == 0):
+            pairs.append((command, rc))
+    return tuple(pairs)
+
+def observed_smoke_commands(root, item) -> tuple[tuple[str, int], ...]:
+    log = json.loads((root / item["path"]).read_bytes())
+    need(isinstance(log, dict), "reviewer smoke must be a JSON record")
+    return () if log.get("status") == "not_run" else _smoke_command_pairs(log)
+
+def check_smoke(root, item, verdict):
+    log=json.loads((root/item["path"]).read_bytes())
+    need(isinstance(log,dict), "reviewer smoke must be a JSON record")
+    expected=(verdict=="approved")
+    if any(rc == 0 or not expected for _, rc in _smoke_command_pairs(log)):
+        return
     if not expected and log.get("status")=="not_run" and isinstance(log.get("reason"),str) and log["reason"].strip():
         return
     raise ValueError("approved review lacks a successful smoke command and rc=0" if expected else

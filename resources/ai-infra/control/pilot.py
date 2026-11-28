@@ -16,7 +16,8 @@ import plan_head
 import development
 from comparison import IDENTITY_FIELDS
 from stage_catalog import (
-    CAPABILITIES, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS,
+    ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS,
+    ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS, STAGE_REFERENCES,
     has_capability, remote_kind, stage_parent_bounds,
 )
 from stage_prompts import render_stage_prompt
@@ -69,52 +70,98 @@ class Pilot:
     def initialize(self, meta, goal, facts, roles, reuse_request=None, ssh_target=None):
         require(stage_id(meta['run']) and meta['terminal'], 'missing Run or coordinator terminal')
         require(Path(meta['workspace']).is_dir(), 'Orca project workspace is unavailable')
-        lock_path=self.control/'input-lock.json'
-        for binding in (lock_path,self.store/'anchor/anchor.json'):
-            if binding.exists():
-                require(load(binding).get('workflow_version')=='1.9', 'use the original pilot for this older Run or initialize a new Run')
-        workflow=admission.safe_file(self.bundle,'AGENTS.md').read_bytes()
-        require(bool(workflow.strip()), 'AGENTS.md is empty')
         fact_files = tree_files(facts)
         require(fact_files or meta.get('factsConversation'), 'facts directory is empty')
-        role_files = {role: admission.safe_file(roles, role+'.md').read_bytes() for _,role,_,_ in ROLES.values()
-                      if role != 'facts' or meta.get('factsConversation')}
-        self.control.mkdir(parents=True, exist_ok=True)
-        self.work.mkdir(parents=True, exist_ok=True)
-        # A partially initialized run can only be resumed with the same selection.
-        helpers = {'record.py': (self.bundle/'control/record.py').read_bytes(),
-                   'evidence.py': (self.bundle/'tooling/evidence.py').read_bytes()}
+        goal_bytes = goal.read_bytes()
         target = None
         if ssh_target is not None:
             from ssh_target import validate_target
             target = encoded(validate_target(ssh_target))
-            helpers.update({name:(self.bundle/'tooling'/name).read_bytes() for name in REMOTE_HELPERS})
-        if lock_path.exists():
-            for name in helpers:
-                if (self.control/name).exists():
-                    helpers[name] = admission.safe_file(self.control, name).read_bytes()
-        lock = dict(meta=meta, workflow_version='1.9', workflow_sha256=digest(workflow),
-                    helpers={name:digest(content) for name,content in helpers.items()}, goal_sha256=digest(goal.read_bytes()), facts={k:digest(v) for k,v in fact_files.items()},
-                    roles={k:digest(v) for k,v in role_files.items()}, reuse_request=reuse_request, capabilities=CAPABILITIES)
-        if target is not None:
-            lock['execution_target_sha256'] = digest(target)
-        immutable(lock_path,encoded(lock))
-        immutable(self.control/'run-meta.json',encoded(meta))
+        request = dict(meta=meta, goal_sha256=digest(goal_bytes), facts={k:digest(v) for k,v in fact_files.items()},
+                       reuse_request=reuse_request, execution_target_sha256=digest(target) if target is not None else None)
+        lock_path = self.control/'input-lock.json'
+        resume = lock_path.exists() or lock_path.is_symlink()
+        anchor_path = self.store/'anchor/anchor.json'
+        if anchor_path.exists() or anchor_path.is_symlink():
+            require(load(admission.safe_file(self.root, 'control/store/anchor/anchor.json')).get('workflow_version') == '1.9',
+                    'use the original pilot for this older Run or initialize a new Run')
+
+        def bundle_file(name):
+            return admission.safe_file(self.bundle, name).read_bytes()
+
+        def frozen_file(name, source, expected):
+            path = self.root / name
+            raw = None
+            if path.exists() or path.is_symlink():
+                raw = admission.safe_file(self.root, name).read_bytes()
+            elif (self.bundle / source).exists() or (self.bundle / source).is_symlink():
+                raw = bundle_file(source)
+            require(raw is not None and digest(raw) == expected,
+                    'cannot resume interrupted initialization: frozen artifact does not match input-lock.json')
+            return raw
+
+        def helper_source(name):
+            return ('control/' if name == 'record.py' else 'tooling/') + stage_id(name.removesuffix('.py')) + '.py'
+
+        role_dir = roles.relative_to(self.bundle).as_posix() + '/'
+        if resume:
+            lock_bytes = admission.safe_file(self.root, 'control/input-lock.json').read_bytes()
+            lock = json.loads(lock_bytes)
+            require(lock.get('workflow_version') == '1.9',
+                    'use the original pilot for this older Run or initialize a new Run')
+            require(all(lock.get(k) == v for k, v in request.items()), 'initialization request differs from input-lock.json')
+            initialized = self.control/'initialized.json'
+            if initialized.exists() or initialized.is_symlink():
+                require(load(admission.safe_file(self.root, 'control/initialized.json'))['input_lock_sha256'] == digest(lock_bytes),
+                        'run input lock changed')
+            workflow = frozen_file('control/store/anchor/workflow.md', 'AGENTS.md', lock['workflow_sha256'])
+            helpers = {name:frozen_file('control/'+name, helper_source(name), sha) for name, sha in lock['helpers'].items()}
+            role_files = {role:frozen_file('control/roles/'+role+'.md', role_dir+role+'.md', sha)
+                          for role, sha in lock['roles'].items()}
+            references = {name:frozen_file('control/references/'+name, 'references/'+name, sha)
+                          for name, sha in lock.get('references', {}).items()}
+        else:
+            workflow = bundle_file('AGENTS.md')
+            helper_names = ('record.py', 'evidence.py', *(REMOTE_HELPERS if target is not None else ()))
+            helpers = {name:bundle_file(helper_source(name)) for name in helper_names}
+            role_files = {role:bundle_file(role_dir+role+'.md') for _,role,_,_ in ROLES.values()
+                          if role != 'facts' or meta.get('factsConversation')}
+            references = {name:bundle_file('references/'+name) for name in ALL_REFERENCES}
+            lock = dict(request, workflow_version='1.9', workflow_sha256=digest(workflow), capabilities=CAPABILITIES,
+                        helpers={k:digest(v) for k,v in helpers.items()}, roles={k:digest(v) for k,v in role_files.items()},
+                        references={k:digest(v) for k,v in references.items()})
+            if target is None:
+                lock.pop('execution_target_sha256')
+            lock_bytes = encoded(lock)
+
+        require(bool(workflow.strip()), 'AGENTS.md is empty')
+        physical_subdir(self.root, 'control')
+        store = physical_subdir(self.control, 'store')
+        require(not (store/'anchor').is_symlink(), 'store anchor cannot be a symlink')
+        self.work.mkdir(parents=True, exist_ok=True)
         install_inputs(self.work/'facts', fact_files)
+        role_path = physical_subdir(self.control, 'roles')
         for name, data in role_files.items():
-            immutable(self.control/'roles'/(name+'.md'),data)
-        immutable(physical_subdir(self.work, 'common')/'goal.md',goal.read_bytes())
+            immutable(role_path/checked_name(name+'.md'),data)
+        if references:
+            reference_path = physical_subdir(self.control, 'references')
+            for name, content in references.items():
+                immutable(reference_path/checked_name(name),content)
+        frozen_goal = physical_subdir(self.work, 'common')/'goal.md'
+        immutable(frozen_goal, goal_bytes)
         for name,content in helpers.items():
-            immutable(self.control/name,content)
-        anchor=admission.init(self.store,meta['run'],self.work/'common/goal.md',workflow,target)
-        log_once(self.control/'initialized.json',dict(anchor, input_lock_sha256=digest((self.control/'input-lock.json').read_bytes())))
+            immutable(self.control/checked_name(name),content)
+        anchor = admission.init(store, meta['run'], frozen_goal, workflow, target, restore_missing=resume)
+        immutable(lock_path, lock_bytes)
+        immutable(self.control/'run-meta.json', encoded(meta))
+        log_once(self.control/'initialized.json', dict(anchor, input_lock_sha256=digest(lock_bytes)))
         return anchor
 
     def lock(self):
-        path=self.control/'input-lock.json'
-        data=load(path)
+        raw = admission.safe_file(self.root, 'control/input-lock.json').read_bytes()
+        data = json.loads(raw)
         require(data.get('workflow_version')=='1.9','use the original pilot for this older Run or initialize a new Run')
-        require(load(self.control/'initialized.json')['input_lock_sha256']==digest(path.read_bytes()),'run input lock changed')
+        require(load(self.control/'initialized.json')['input_lock_sha256']==digest(raw),'run input lock changed')
         require(data['meta']==load(self.control/'run-meta.json'),'run metadata changed')
         confirmation = self.control/'fact-confirmation.json'
         if data['meta'].get('factsConversation') and confirmation.exists():
@@ -150,15 +197,28 @@ class Pilot:
         inputs = {'role.md':role_bytes,'goal.md':goal,**{'facts/'+k:v for k,v in facts.items()}}
         if not has_capability(data, 'single_workflow_copy'):
             inputs['workflow.md'] = workflow
+        if has_capability(data, 'reference_guides'):
+            for name in STAGE_REFERENCES.get(kind, ()):
+                inputs['references/'+name] = self.reference_guide(data, name)
         if data.get('execution_target_sha256') and remote_kind(kind, has_capability(data, 'design_smoke')):
             target=admission.safe_file(self.store/'anchor','execution-target.json').read_bytes()
             require(digest(target)==data['execution_target_sha256'], 'frozen SSH target changed')
             inputs['execution-target.json'] = target
         return inputs
 
+    def reference_guide(self, data, name):
+        raw = admission.safe_file(self.root, 'control/references/'+name).read_bytes()
+        require(digest(raw) == data['references'][name], 'frozen reference guide changed: '+name)
+        return raw
+
     def inputs(self, data, spec, extra):
         mounted=self.initial_inputs(data,spec['kind'])
+        guides = has_capability(data, 'reference_guides')
+        if guides:
+            require(not any(name.startswith('references/') for name in extra), 'reference guides must come from the input lock')
         mounted.update(extra)
+        if guides and spec['kind'] in ('plan', 'design') and 'arbiter' in spec['parents']:
+            mounted['references/arbiter-graft-guide.md'] = self.reference_guide(data, 'arbiter-graft-guide.md')
         for alias,ref in spec['parents'].items():
             if spec['kind']=='replication' and alias=='baseline':
                 mounted['baseline-reference.json']=encoded(ref)
@@ -187,7 +247,11 @@ class Pilot:
                   stage=stage,run=data['meta']['run'],kind=kind,parents=refs,requires=requires,
                   goal_sha256=data['goal_sha256'],role_sha256=data['roles'][role],
                   files=['report.md','handoff.json',*extra_files],evidence_required=required_ids(kind))
+        if kind in BUSINESS_REVIEWS and has_capability(data, 'review_proof_basis'):
+            spec['review_proof_basis'] = True
         if kind=='design_arbiter':
+            if has_capability(data, 'arbiter_pick_graft'):
+                spec['arbiter_pick_graft'] = True
             stage_id(blind_proposals['pair'])
             for slot in ('proposal_a','proposal_b'):
                 require(digest(supplied[slot+'/report.md'])==blind_proposals[slot+'_sha256'], 'blind proposal digest differs')
@@ -318,19 +382,18 @@ class Pilot:
         names=set(spec['files'])
         if spec.get('execution_target_sha256') and (spec['kind'] in SMOKE_AUTHORS or spec['kind'] in SMOKE_REVIEWERS):
             names.update(('remote-smoke.json','remote-smoke-execution.json'))
-        manifest = job/'out'/MANIFEST
-        if manifest.is_file() and not manifest.is_symlink():
+        try:
+            manifest = admission.safe_file(job, 'out/'+MANIFEST)
             names.add(MANIFEST)
-            try:
-                for link in load(manifest)['items']:
-                    checked_name(link['path'])
-                    names.add(link['path'])
-            except (ValueError,KeyError,TypeError):
-                pass
+            for link in load(manifest)['items']:
+                checked_name(link['path'])
+                names.add(link['path'])
+        except (ValueError,OSError,KeyError,TypeError):
+            pass
         files={}
         for name in sorted(names):
             try:
-                b=admission.safe_file(job/'out',name).read_bytes()
+                b=admission.safe_file(job,'out/'+name).read_bytes()
             except (ValueError,OSError):continue
             immutable(dest/'files'/name,b)
             files[name]=digest(b)
@@ -351,7 +414,7 @@ class Pilot:
     def confirm_remote(self, data, spec, job, done):
         from remote_experiment import fetch_result, receipt_bytes
         kind = spec['kind']
-        if kind in SMOKE_REVIEWERS and load(admission.safe_file(job/'out','handoff.json')).get('verdict')=='changes_requested':
+        if kind in SMOKE_REVIEWERS and load(admission.safe_file(job,'out/handoff.json')).get('verdict')=='changes_requested':
             return
         checkpoint = self.store/'remote-verifications'/(spec['stage']+'.json')
         assignment_hash = digest(admission.encode(spec))
@@ -464,6 +527,23 @@ class Pilot:
             require(done.get('follow_up_of')==prior['dispatch'] and done['session']==prior['session']
                     and done['task']!=prior['task'] and done['dispatch']!=prior['dispatch'],'technical correction lost original author')
         try:
+            subject = SMOKE_REVIEWERS.get(spec['kind'])
+            if subject and spec.get('review_proof_basis'):
+                handoff = load(admission.safe_file(job, 'out/handoff.json'))
+                require(isinstance(handoff, dict), 'review handoff must be a JSON record')
+                if handoff.get('verdict') == 'smoke_unavailable':
+                    expected = {k:spec[k] for k in ('run','stage','goal_sha256','parents')}
+                    expected.update(task=done['task'], dispatch=done['dispatch'],
+                                    subject_sha256=spec['parents'][subject]['sha256'])
+                    require(all(handoff.get(k) == v for k, v in expected.items()), 'smoke outage handoff identity differs')
+                    reason = handoff.get('operational_reason')
+                    require(isinstance(reason, str) and reason.strip() and len(reason) <= 1000,
+                            'smoke outage requires a nonblank operational_reason of at most 1000 characters')
+                    smoke = load(admission.safe_file(job, 'out/smoke-log.json'))
+                    require(isinstance(smoke, dict) and smoke.get('status') == 'not_run'
+                            and isinstance(smoke.get('reason'), str) and smoke['reason'].strip(),
+                            'smoke outage requires a not_run smoke log with a reason')
+                    raise ValueError('operational smoke unavailable: '+reason)
             if remote:
                 from remote_experiment import RemotePending
                 try:

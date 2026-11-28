@@ -7,6 +7,7 @@ import sys
 
 from admission import safe_file
 from development import checkout, git
+from experiment_ledger import read_ledger_bytes
 from materials import digest, immutable, physical_subdir
 from pilot import encoded, load, require
 from stage_catalog import has_capability
@@ -147,6 +148,8 @@ def prepare_task(root, pilot, state, row, *, lock=None):
         inputs["criteria.json"] = encoded(state["criteria"])
     decisions = [record for record in state["decisions"] if role == "meta_review" or record["gate"] != "facts"]
     if role == "meta_review":
+        if state.get("ledgerSha") is not None:
+            inputs["experiments.tsv"] = read_ledger_bytes(state, max_bytes=512 * 1024)
         for record in decisions:
             require(load(root / "decisions" / (record["token"] + ".json")) == record,
                     "signed decision differs from its recorded receipt")

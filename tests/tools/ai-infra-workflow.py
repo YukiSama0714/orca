@@ -14,14 +14,40 @@ BUNDLE = Path(__file__).resolve().parents[2] / "resources/ai-infra"
 sys.path.insert(0, str(BUNDLE))
 import engine
 import admission
+import comparison
 import development
+import evidence
+import experiment_ledger
 import plan_head
 import remote_experiment
+import review_verdict
 import stage_catalog
 import strict_pair
 from native_driver import NativeDriver, model_route, save
 from pilot import Pilot, has_capability
 from materials import digest, tree_files
+
+PRE_REV6_CAPABILITIES = [
+    "amend_criteria", "baseline_analysis", "baseline_analysis_followup", "deadlock_triage",
+    "design_arbiter", "design_smoke", "direct_g3_on_clean_pass", "direct_scout_metrics",
+    "meta_review", "optional_text_evidence", "parallel_research", "single_workflow_copy",
+]
+REV6_CAPABILITIES = ["reference_guides", "review_proof_basis", "experiment_ledger", "arbiter_pick_graft"]
+LEDGER_PREVIEW = {"stageId": "__run__", "name": "experiments.tsv"}
+SMOKE_COMMAND = "python script.py --mode smoke"
+
+
+def finding(**fields):
+    row = dict(id="issue1", severity="blocker", trigger="long requests", consequence="missing latency", recheck="add test")
+    row.update(fields)
+    return row
+
+
+def execution_proof(**fields):
+    proof = dict(command=SMOKE_COMMAND, exit_code=2, observed="The required option is missing.", evidence_id="reviewer-smoke")
+    proof.update(fields)
+    return finding(basis="executed", proof=proof)
+
 
 VERIFY_SMOKE = (
     "import json, os, sys\nfrom pathlib import Path\n"
@@ -35,6 +61,104 @@ VERIFY_SMOKE = (
 
 
 class StageCatalogInvariants(unittest.TestCase):
+    def test_legacy_smoke_preserves_observed_commands_under_not_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            smoke = root / "smoke-log.json"
+            smoke.write_bytes(engine.encoded({"status": "not_run", "reason": "unavailable",
+                                              "commands": [{"command": SMOKE_COMMAND, "rc": 0}]}))
+            item = {"path": smoke.name}
+            evidence.check_smoke(root, item, "approved")
+            evidence.check_smoke(root, item, "changes_requested")
+            self.assertEqual(evidence.observed_smoke_commands(root, item), ())
+
+    def test_review_findings_bind_proof_and_preserve_historic_ids(self):
+        executed = execution_proof()
+        missing_evidence = execution_proof()
+        del missing_evidence["proof"]["evidence_id"]
+        cases = (
+            (finding(), "needs an executed or static_contradiction"),
+            (finding(basis="unverified"), "unverified findings cannot be blockers"),
+            (missing_evidence, "frozen evidence_id"),
+            (execution_proof(evidence_id=""), "frozen evidence_id"),
+            (execution_proof(evidence_id="unknown"), "frozen evidence_id"),
+            (execution_proof(exit_code=True), "integer exit_code"),
+            (finding(basis="static_contradiction", proof={"location": " "}), "nonblank location"),
+            (finding(severity="suggestion", basis="unverified", proof={}), "without a verified basis"),
+        )
+        for row, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                review_verdict.blocker_states({"findings": [row], "verdict": "changes_requested"}, {},
+                                              require_basis=True, evidence_ids={"reviewer-smoke"})
+        for prior, status in (("open", "still_open"), ("closed", "reopened")):
+            hand = {"findings": [executed], "verdict": "changes_requested", "resolutions": [
+                {"id": "issue1", "status": status, "reason": "reproduced on the current version"},
+            ]}
+            kwargs = dict(require_basis=True, evidence_ids={"reviewer-smoke"},
+                          evidence_commands={"reviewer-smoke": ((SMOKE_COMMAND, 2),)})
+            self.assertEqual(review_verdict.blocker_states(hand, {"issue1": prior}, **kwargs), {"issue1": "open"})
+            with self.assertRaisesRegex(ValueError, "needs an executed or static_contradiction"):
+                review_verdict.blocker_states({**hand, "findings": [finding()]}, {"issue1": prior}, **kwargs)
+        closed = {"findings": [], "verdict": "approved", "resolutions": [
+            {"id": "issue1", "status": "closed", "reason": "fixed"},
+        ]}
+        self.assertEqual(review_verdict.blocker_states(closed, {"issue1": "open"}, require_basis=True), {"issue1": "closed"})
+        with self.assertRaisesRegex(ValueError, "already identifies a blocker"):
+            review_verdict.blocker_states({**closed, "findings": [finding(severity="suggestion")]},
+                                          {"issue1": "open"}, require_basis=True)
+        self.assertEqual(review_verdict.blocker_states({"findings": [finding(proof=False)],
+                                                        "verdict": "changes_requested"}, {}), {"issue1": "open"})
+
+    def test_comparison_summary_uses_only_matching_observations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder)
+            pilot = type("Fixture", (), {"store": store})()
+
+            def seal(stage, readings):
+                raw = engine.encoded({"measurements": [
+                    dict(metric="latency", cohort=label, unit="ms", statistic="p99", value=value)
+                    for label, value in readings.items()
+                ]})
+                job = store / "stages" / stage
+                (job / "files").mkdir(parents=True, exist_ok=True)
+                (job / "files/results.json").write_bytes(raw)
+                receipt = engine.encoded({"files": {"results.json": digest(raw)}})
+                (job / "receipt.json").write_bytes(receipt)
+                return {"id": stage, "sha256": digest(receipt)}
+
+            for left, right, expected in (
+                ({}, {}, "no comparable observations"),
+                ({"small": 10}, {"large": 12}, "no comparable observations"),
+                ({"small": 0}, {"small": 12}, "1 matched observations; relative change unavailable (zero baseline)"),
+                ({"small": 10, "warmup": 0, "large": 20}, {"small": 8, "warmup": 0},
+                 "2 matched observations; max relative delta 20.00%; 1 zero-baseline observations excluded; 1 observations missing a peer"),
+            ):
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(comparison.summarize_comparison(pilot, seal("left", left), seal("right", right)), expected)
+
+    def test_ledger_cells_normalize_redact_and_escape_in_that_order(self):
+        stage = "s123-gemini_draft"
+        state = {"stages": [{"id": stage, "role": "gemini_draft", "pair": "pair-one", "session": stage + "-session"}],
+                 "publishedPairs": {"published-pair": "unused"}}
+        base = dict(ts="  time\r\nnext ", kind="test\x7f", commit=" abc\x01 ", evidence=" report.md\t link ")
+        for index, prefix in enumerate("=+-@"):
+            token = "gate-" + ("a" * 30) + str(index)
+            experiment_ledger.record_entry(state, dict(base, stage=token, verdict=f" \t{prefix}{stage}-session ",
+                                     summary=f"\t{prefix} {stage} {stage[:4]}\x00{stage[4:]} pair-one published-pair\r\n row\x02"))
+            self.assertEqual(state["ledger"][-1], dict(ts="time next", stage=token, kind="test", commit="abc",
+                             verdict=f"'{prefix}[redacted]", summary=f"'{prefix} [redacted] [redacted] [redacted] [redacted] row",
+                             evidence="report.md link"))
+        original = experiment_ledger.read_ledger_bytes(state)
+        self.assertEqual(original.splitlines()[0], b"ts\tstage\tkind\tcommit\tverdict\tsummary\tevidence")
+        self.assertEqual(len(original.splitlines()), 5)
+        state["ledger"][0]["summary"] = "tampered"
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            experiment_ledger.read_ledger_bytes(state)
+        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+            experiment_ledger.prepare_entry(state, dict(base, stage="new", verdict="ok", summary="new"))
+        with self.assertRaisesRegex(ValueError, "empty experiment ledger cannot carry a digest"):
+            experiment_ledger.read_ledger_bytes({"ledger": [], "ledgerSha": "bad"})
+
     def test_evidence_contract_and_cli_work_with_only_the_standalone_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             job = Path(temporary)
@@ -119,8 +243,8 @@ class Recorder:
     def status(self, stage):
         return self.completed.get(stage, {"state": "pending"})
 
-    def finish(self, p, row, decline=(), *, draft=None, questions=None,
-               verification="passed", triage_action="revise", fields=None, attachment=None):
+    def finish(self, p, row, decline=(), *, draft=None, questions=None, verification="passed",
+               triage_action="revise", fields=None, attachment=None, smoke_log=None):
         stage = row["id"]
         event = self.dispatched[stage]
         task = event["taskId"]
@@ -177,15 +301,12 @@ class Recorder:
                 verdict="changes_requested" if rejected else "approved", findings=[]
             )
             if rejected:
-                hand["findings"] = [
-                    {
-                        "id": "issue1",
-                        "severity": "blocker",
-                        "trigger": "long requests",
-                        "consequence": "missing latency",
-                        "recheck": "add test",
-                    }
-                ]
+                blocker = finding()
+                if assignment.get("review_proof_basis"):
+                    blocker.update(basis="static_contradiction", proof={
+                        "location": "report.md §2", "contradiction": "The required latency check is missing.",
+                    })
+                hand["findings"] = [blocker]
             previous = receipt("previous_" + kind).get("blocker_states", {})
             if previous.get("issue1") == "open" or (rejected and "issue1" in previous):
                 hand["resolutions"] = [
@@ -196,8 +317,10 @@ class Recorder:
             if "reviewer-smoke" in assignment["evidence_required"]:
                 write(
                     "smoke-log.json",
-                    {"status": "not_run", "reason": "Smoke is blocked by a missing assertion."}
-                    if rejected else {"status": "passed", "command": "python script.py --mode smoke", "rc": 0},
+                    smoke_log if smoke_log is not None else (
+                        {"status": "not_run", "reason": "Smoke is blocked by a missing assertion."}
+                        if rejected else {"status": "passed", "command": SMOKE_COMMAND, "rc": 0}
+                    ),
                 )
                 files["reviewer-smoke"] = "smoke-log.json"
         review_key = {"plan": "previous_review", "design": "previous_design_review",
@@ -286,11 +409,15 @@ class Recorder:
             hand.update(target_phase=assignment["blind_proposals"]["target_phase"], preferred="hybrid",
                         adopted_from_a=["Load shape"], adopted_from_b=["Failure check"],
                         key_divergences=["Request sizes"], rationale="Each proposal covers a distinct failure mode.")
+            if assignment.get("arbiter_pick_graft"):
+                hand.update(base_proposal="proposal_a", rejected_points=[])
         if kind == "baseline_analysis":
             hand.update(reproducibility="noisy", recommendation="replan_baseline",
                         summary="The longest cohort needs a fixed arrival rate.")
         hand.update(fields or {})
-        if remote and admission.remote_kind(kind, assignment.get("design_smoke")) and hand.get("verdict") != "changes_requested":
+        if remote and admission.remote_kind(kind, assignment.get("design_smoke")) and hand.get("verdict") not in (
+            "changes_requested", "smoke_unavailable"
+        ):
             smoke = kind in admission.SMOKE_AUTHORS or kind in admission.SMOKE_REVIEWERS
             raw_name = "remote-smoke.json" if smoke else "results.json"
             proof_name = "remote-smoke-execution.json" if smoke else "remote-execution.json"
@@ -735,17 +862,21 @@ class CandidateWorkflow(unittest.TestCase):
         transport.start()
         self.addCleanup(transport.stop)
 
-    def initialize(self, *, legacy=False, **extra):
+    def initialize(self, *, legacy=False, pre_rev6=False, **extra):
         self.run = engine.operate(self.root, "create", {
             "id": "infra-check", "workspaceId": "folder-x", "workspace": str(self.workspace),
             "goal": "Exercise candidate checks", "runId": "run_fixture", "terminal": "terminal_fixture",
             **extra,
         })
         self.pilot = Pilot(self.root)
-        if legacy:
+        if legacy or pre_rev6:
             path = self.pilot.control / "input-lock.json"
             lock = engine.load(path)
-            del lock["capabilities"]
+            del lock["references"]
+            if legacy:
+                del lock["capabilities"]
+            else:
+                lock["capabilities"] = PRE_REV6_CAPABILITIES
             path.write_bytes(engine.encoded(lock))
             initialized = self.pilot.control / "initialized.json"
             initialized.write_bytes(engine.encoded({
@@ -789,6 +920,13 @@ class CandidateWorkflow(unittest.TestCase):
     def state(self):
         with closing(sqlite3.connect(self.root / "workflow.sqlite")) as db:
             return json.loads(db.execute("select body from workflow").fetchone()[0])
+
+    def write_state(self, state):
+        with closing(sqlite3.connect(self.root / "workflow.sqlite")) as db, db:
+            db.execute("update workflow set body=? where id=1", (json.dumps(state, ensure_ascii=False),))
+
+    def ledger(self):
+        return self.state()["ledger"]
 
     def assert_parent(self, row, alias, parent):
         self.assertEqual(self.assignment(row)["parents"][alias]["stage"], parent["id"])
@@ -838,14 +976,400 @@ class CandidateWorkflow(unittest.TestCase):
         self.measure()
         self.decide("develop")
 
+    def test_reference_guides_follow_the_frozen_stage_contract(self):
+        self.initialize()
+        self.approve_topic()
+        lock = self.pilot.lock()
+        names = ("benchmark-checklist.md", "review-evidence-guide.md", "arbiter-graft-guide.md")
+        for name in names:
+            self.assertEqual(lock["references"][name], digest((BUNDLE / "references" / name).read_bytes()))
+        benchmark, review, arbiter = ("references/" + name for name in names)
+        mounts = {
+            "metrics": {benchmark}, "plan": {benchmark}, "review": {benchmark, review},
+            "baseline_analysis": {benchmark}, "design": {benchmark}, "design_review": {benchmark, review},
+            "code_review": {review}, "candidate_verification": {benchmark}, "deadlock_triage": {review},
+            "design_arbiter": {arbiter},
+        }
+        for role in stage_catalog.ROLES:
+            with self.subTest(role=role):
+                mounted = self.pilot.initial_inputs(lock, role)
+                self.assertEqual({name for name in mounted if "references/" in name}, mounts.get(role, set()))
+        plan = self.start("plan")
+        self.assertEqual(set(tree_files(self.job(plan) / "inputs/references")), {names[0]})
+
+    @unittest.skipIf(os.name != "posix", "symlink fixture")
+    def test_reference_reads_reject_symlinks_even_with_matching_bytes(self):
+        self.initialize()
+        self.approve_topic()
+        lock = self.pilot.lock()
+        refs = self.pilot.control / "references"
+        name = "benchmark-checklist.md"
+        guide = refs / name
+        original = guide.read_bytes()
+        guide.write_bytes(b"changed guide")
+        with self.assertRaisesRegex(ValueError, "frozen reference guide changed"):
+            self.pilot.initial_inputs(lock, "metrics")
+        copied = refs.with_name("copied-guides")
+        refs.rename(copied)
+        (copied / name).write_bytes(original)
+        refs.symlink_to(copied, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink artifact: control/references/"):
+            self.pilot.initial_inputs(lock, "metrics")
+        refs.unlink()
+        copied.rename(refs)
+        guide.unlink()
+        guide.symlink_to(BUNDLE / "references" / name)
+        with self.assertRaisesRegex(ValueError, "symlink artifact: control/references/"):
+            self.pilot.initial_inputs(lock, "metrics")
+
+    def test_interrupted_init_restores_only_bytes_bound_by_the_lock(self):
+        self.initialize()
+        copied = self.root.parent / "bundle"
+        shutil.copytree(BUNDLE, copied, ignore=shutil.ignore_patterns("__pycache__"))
+        pilot = Pilot(self.root, bundle=copied)
+        args = (pilot.lock()["meta"], self.root / "origin/goal.md", self.root / "origin/facts", copied / "roles")
+        lock_path = pilot.control / "input-lock.json"
+        original = lock_path.read_bytes()
+        initialized = pilot.control / "initialized.json"
+        initialized.unlink()
+        workflow = pilot.store / "anchor/workflow.md"
+        workflow.unlink()
+        (pilot.control / "evidence.py").unlink()
+        guide = pilot.control / "references/benchmark-checklist.md"
+        guide.unlink()
+        bundle_guide = copied / "references/benchmark-checklist.md"
+        frozen_guide = bundle_guide.read_bytes()
+        bundle_guide.write_bytes(b"changed after an upgrade")
+        with self.assertRaisesRegex(ValueError, "cannot resume interrupted initialization: frozen artifact does not match input-lock.json"):
+            pilot.initialize(*args)
+        self.assertFalse(initialized.exists())
+        self.assertFalse(guide.exists())
+        bundle_guide.write_bytes(frozen_guide)
+        pilot.initialize(*args)
+        self.assertEqual(guide.read_bytes(), frozen_guide)
+        self.assertEqual(workflow.read_bytes(), (BUNDLE / "AGENTS.md").read_bytes())
+        self.assertEqual((pilot.control / "evidence.py").read_bytes(), (BUNDLE / "tooling/evidence.py").read_bytes())
+        self.assertEqual(lock_path.read_bytes(), original)
+
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                old = json.loads(original)
+                old.pop("references")
+                old.pop("capabilities")
+                if explicit:
+                    old["capabilities"] = PRE_REV6_CAPABILITIES
+                shutil.rmtree(pilot.control / "references", ignore_errors=True)
+                lock_bytes = json.dumps(old, indent=4).encode()
+                lock_path.write_bytes(lock_bytes)
+                initialized.unlink()
+                (pilot.control / "roles/metrics.md").unlink()
+                (copied / "AGENTS.md").write_bytes(b"upgraded instructions")
+                pilot.initialize(*args)
+                self.assertEqual(lock_path.read_bytes(), lock_bytes)
+                self.assertFalse((pilot.control / "references").exists())
+                self.assertEqual((pilot.control / "roles/metrics.md").read_bytes(), (BUNDLE / "roles/metrics.md").read_bytes())
+                self.assertEqual({name: has_capability(pilot.lock(), name) for name in REV6_CAPABILITIES},
+                                 dict.fromkeys(REV6_CAPABILITIES, False))
+
+    def test_pre_upgrade_explicit_lock_preserves_legacy_drafts_and_review(self):
+        self.initialize(pre_rev6=True, designRoute="dual")
+        self.approve_topic()
+        self.seal("gemini_draft")
+        self.seal("opus_draft")
+        arbiter = self.seal("design_arbiter")
+        self.assertNotIn("arbiter_pick_graft", self.assignment(arbiter))
+        self.assertNotIn("rejected_points", engine.load(self.job(arbiter) / "out/handoff.json"))
+        self.assertFalse((self.job(arbiter) / "inputs/references").exists())
+        plan = self.seal("plan")
+        self.assertFalse((self.job(plan) / "inputs/references").exists())
+        review = self.seal("review", rejected=True)
+        self.assertNotIn("review_proof_basis", self.assignment(review))
+        review_receipt = engine.load(self.pilot.store / "stages" / review["id"] / "receipt.json")
+        self.assertEqual(review_receipt["blocker_states"], {"issue1": "open"})
+        self.assertFalse(self.run["hasExperimentLedger"])
+        with self.assertRaisesRegex(ValueError, "experiment ledger is unavailable"):
+            engine.operate(self.root, "artifact", LEDGER_PREVIEW)
+
+    def test_executed_review_proof_requires_the_frozen_smoke_pair(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        first = self.seal("review", rejected=True, fields={"findings": [execution_proof()]},
+                          smoke_log={"status": "failed", "command": SMOKE_COMMAND, "rc": 2})
+        self.seal("plan")
+        second = self.start("review")
+        self.assertEqual(second["session"], first["session"])
+        self.assertTrue(self.assignment(second)["review_proof_basis"])
+        smoke = {"command": SMOKE_COMMAND, "rc": 2}
+        for log in ({"commands": [{**smoke, "rc": 3}]}, {"commands": [{"command": "other --mode=smoke", "rc": 2}]},
+                    {"status": "not_run", "reason": "blocked", "commands": [smoke]}):
+            self.native.finish(self.pilot, second, ("review",), fields={"findings": [execution_proof()]}, smoke_log=log)
+            done = {**self.native.status(second["id"]), "completed": True, "message_id": "fixture"}
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "does not match an observed command/rc"):
+                admission.freeze(self.pilot.store, self.assignment(second), self.job(second) / "out", done)
+        self.seal("review", rejected=True, fields={"findings": [execution_proof()]}, smoke_log={"commands": [smoke]})
+        self.assertEqual(self.stage("review")["status"], "sealed")
+        self.assertEqual(self.run["phase"], "deadlock_triage")
+
+    def check_smoke_outage_repair(self, target):
+        self.initialize(**({"executionTarget": target} if target else {}))
+        self.approve_topic()
+        self.seal("plan")
+        first = self.seal("review", rejected=True)
+        plan = self.seal("plan")
+
+        def outage(row):
+            self.native.finish(self.pilot, row, fields={"verdict": "smoke_unavailable", "operational_reason": "interpreter offline"},
+                               smoke_log={"status": "not_run", "reason": "interpreter offline"})
+            self.advance()
+            rejected = engine.load(self.pilot.control / "rejected" / row["id"] / "decision.json")
+            self.assertEqual(rejected["reason"], "operational smoke unavailable: interpreter offline")
+            self.assertFalse((self.pilot.store / "stages" / row["id"]).exists())
+            self.assertFalse((self.pilot.store / "remote-verifications" / (row["id"] + ".json")).exists())
+
+        row = self.start("review")
+        with patch.object(Pilot, "confirm_remote", side_effect=AssertionError("outage attempted SSH confirmation")):
+            outage(row)
+            retry = self.start("review")
+            self.assertEqual(retry["session"], row["session"])
+            spec = self.assignment(retry)
+            self.assertTrue(spec["review_proof_basis"])
+            self.assertEqual(spec["revision_predecessor"], "previous_review")
+            self.assert_parent(retry, "plan", plan)
+            self.assert_parent(retry, "previous_review", first)
+            outage(retry)
+        self.assertEqual((self.run["gate"]["id"], self.run["gate"]["choices"]), ("review_budget", ["revise", "stop"]))
+        self.assertEqual(sum(row["role"] == "plan" for row in self.run["stages"]), 2)
+        prior = engine.load(self.pilot.store / "stages" / first["id"] / "receipt.json")
+        self.assertEqual(prior["blocker_states"], {"issue1": "open"})
+        token = self.run["gate"]["token"]
+        self.decide("stop")
+        self.assertEqual((self.ledger()[-1]["stage"], self.ledger()[-1]["kind"]), (token, "gate:review_budget"))
+
+    def test_local_smoke_outage_keeps_the_original_reviewer_and_subject(self):
+        self.check_smoke_outage_repair(None)
+
+    def test_ssh_smoke_outage_uses_technical_repair_without_remote_confirmation(self):
+        def fetch(projection, target, identity, mode):
+            spec = engine.load(projection / "assignment.json")
+            out = self.pilot.work / "jobs" / spec["stage"] / "out"
+            self.assertEqual(mode, "smoke")
+            return (out / "remote-smoke.json").read_bytes(), engine.load(out / "remote-smoke-execution.json")
+
+        with patch.object(remote_experiment, "fetch_result", side_effect=fetch):
+            self.check_smoke_outage_repair({"destination": "fixture", "port": None, "python": "python3",
+                                            "workdir": "/fixture", "source_root": "/source"})
+
+    @unittest.skipIf(os.name != "posix", "symlink fixture")
+    def test_smoke_outage_does_not_read_through_a_symlinked_output_directory(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        row = self.start("review")
+        self.native.finish(self.pilot, row, fields={"verdict": "smoke_unavailable", "operational_reason": "offline"},
+                           smoke_log={"status": "not_run", "reason": "offline"})
+        out = self.job(row) / "out"
+        copied = self.root.parent / "outside-output"
+        out.rename(copied)
+        out.symlink_to(copied, target_is_directory=True)
+        self.advance()
+        rejected = engine.load(self.pilot.control / "rejected" / row["id"] / "decision.json")
+        self.assertIn("symlink artifact: out/handoff.json", rejected["reason"])
+        self.assertEqual(rejected["files"], {})
+
+    def test_ledger_failure_preserves_the_running_stage_and_retries_exactly_once(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.seal("baseline")
+        self.seal("replication")
+        row = self.start("baseline_analysis")
+        self.native.finish(self.pilot, row)
+        ledger_before = self.ledger()
+        original_read = engine.sealed_file
+
+        def fail_handoff(root, stage, receipt, name):
+            if (stage["id"], name) == (row["id"], "handoff.json"):
+                raise ValueError("injected post-seal read failure")
+            return original_read(root, stage, receipt, name)
+
+        def assert_retryable(state, error):
+            self.assertEqual(state["status"], "blocked")
+            self.assertIn(error, state["error"])
+            self.assertEqual(next(r["status"] for r in state["stages"] if r["id"] == row["id"]), "running")
+            self.assertEqual(self.ledger(), ledger_before)
+
+        with patch.object(engine, "sealed_file", side_effect=fail_handoff):
+            assert_retryable(engine.operate(self.root, "advance", {}), "injected post-seal read failure")
+        self.assertTrue((self.pilot.store / "stages" / row["id"] / "receipt.json").is_file())
+        state = self.state()
+        saved_sha = state["ledgerSha"]
+        state.update(status="running", ledgerSha="0" * 64)
+        self.write_state(state)
+        with self.assertRaisesRegex(ValueError, "experiment ledger integrity mismatch"):
+            engine.operate(self.root, "artifact", LEDGER_PREVIEW)
+        assert_retryable(engine.operate(self.root, "advance", {}), "experiment ledger integrity mismatch")
+        state = self.state()
+        self.assertEqual(state["ledgerSha"], "0" * 64)
+        self.write_state({**state, "ledgerSha": saved_sha})
+        self.run = engine.operate(self.root, "collect", {})
+        self.assertEqual(self.run["gate"]["id"], "G2")
+        self.assertTrue(self.run["hasExperimentLedger"])
+        engine.operate(self.root, "collect", {})
+        ledger = self.ledger()
+        self.assertEqual(len(ledger), len(ledger_before) + 1)
+        self.assertEqual({k: v for k, v in ledger[-1].items() if k != "ts"}, {
+            "stage": row["id"], "kind": "baseline_analysis", "commit": "", "verdict": "noisy:replan_baseline",
+            "summary": "The longest cohort needs a fixed arrival rate.", "evidence": f"{row['id']}/report.md",
+        })
+
+    def test_ledger_redacts_the_session_first_observed_on_code_review_collection(self):
+        self.initialize()
+        self.approve_topic()
+        self.develop()
+        self.seal("design")
+        self.seal("design_review")
+        author = self.seal("implementation")
+        dispatch = self.native.dispatch
+
+        def start_without_session(*args):
+            launch = dispatch(*args)
+            return {k: v for k, v in launch.items() if k != "session"}
+
+        with patch.object(self.native, "dispatch", side_effect=start_without_session):
+            review = self.start("code_review")
+        self.assertNotIn("session", review)
+        verified = self.start("candidate_verification")
+        self.seal("candidate_verification")
+        self.assertEqual(self.run["phase"], "candidate_checks")
+        session = self.native.dispatched[review["id"]]["session"]
+        proof = execution_proof(command="python fixture.py", evidence_id="observation")["proof"]
+        self.seal("code_review", rejected=True, attachment=b"exit=2: missing option",
+                  fields={"findings": [finding(id=session, basis="executed", proof=proof)]})
+        ledger = self.ledger()
+        self.assertEqual([(r["stage"], r["kind"]) for r in ledger[-3:]], [
+            (author["id"], "candidate"), (verified["id"], "verification"), (review["id"], "code_review"),
+        ])
+        self.assertEqual(ledger[-1]["verdict"], "changes_requested (1 blockers)")
+        self.assertEqual(ledger[-1]["summary"], "[redacted]")
+        sealed = engine.load(self.pilot.store / "stages" / review["id"] / "files/handoff.json")
+        self.assertEqual(sealed["findings"][0]["id"], session)
+        self.assertNotIn(session, engine.operate(self.root, "artifact", LEDGER_PREVIEW)["text"])
+        self.assertEqual(self.run["phase"], "implementation")
+
+    def test_ledger_records_both_candidate_checks_from_one_advance_and_keeps_gate_tokens(self):
+        self.initialize()
+        self.approve_topic()
+        self.develop()
+        self.seal("design")
+        self.seal("design_review")
+        author = self.seal("implementation")
+        reviewed, verified = (self.start(role) for role in ("code_review", "candidate_verification"))
+        for row in (reviewed, verified):
+            self.native.finish(self.pilot, row)
+        self.advance()
+        expected = [(author["id"], "candidate"), (reviewed["id"], "code_review"),
+                    (verified["id"], "verification"), (verified["id"], "clean_delivery")]
+        self.assertEqual([(r["stage"], r["kind"]) for r in self.ledger()[-4:]], expected)
+        committed = self.ledger()[-4]["commit"]
+        self.assertEqual([r["commit"] for r in self.ledger()[-4:]], [committed] * 4)
+        self.assertEqual(self.ledger()[-1]["evidence"], f"{verified['id']}/delivery-summary.md")
+        token = self.run["gate"]["token"]
+        request = {"gate": "G3", "token": token, "decision": "deliver", "note": "Ship this result"}
+        engine.operate(self.root, "decide", request)
+        self.assertEqual(self.ledger()[-1], dict(ts=self.state()["decisions"][-1]["at"], stage=token, kind="gate:G3",
+                         commit="", verdict="deliver", summary="Ship this result", evidence=f"decisions/{token}.json"))
+        ledger = self.ledger()
+        engine.operate(self.root, "decide", request)
+        with self.assertRaisesRegex(ValueError, "different response"):
+            engine.operate(self.root, "decide", {**request, "note": "changed"})
+        self.assertEqual(self.ledger(), ledger)
+        self.assertEqual([r["stage"] for r in ledger if r["kind"].startswith("gate:")],
+                         [d["token"] for d in self.state()["decisions"] if d["gate"] in ("G1", "G2", "G3")])
+        self.assertFalse((self.root / "ledger").exists())
+        self.assertFalse((self.root / "experiments.tsv").exists())
+
+    def test_ledger_preview_and_meta_review_mount_use_distinct_byte_caps(self):
+        self.initialize()
+        self.seal("facts")
+        self.decide("stop")
+        state = self.state()
+        ledger = [dict(ts="2026-11-28", stage=f"s{n:05}-candidate_verification", kind="verification", commit="",
+                       verdict="passed", summary="验" * 240, evidence=f"s{n:05}-candidate_verification/report.md")
+                  for n in range(6000)]
+        sha = digest(experiment_ledger.render_ledger(ledger))
+        self.write_state({**state, "ledger": ledger, "ledgerSha": sha})
+        db = self.root / "workflow.sqlite"
+        before = db.read_bytes()
+        preview = engine.operate(self.root, "artifact", LEDGER_PREVIEW)["text"].encode()
+        self.assertEqual(db.read_bytes(), before)
+        self.assertLessEqual(len(preview), 4 * 1024 * 1024)
+        self.assertGreater(len(preview), 512 * 1024)
+        self.assertIn(b"Earlier rows truncated for preview", preview.splitlines()[1])
+        self.assertIn(b"s05999-candidate_verification", preview.splitlines()[-1])
+        self.assertNotIn(b"s00000-candidate_verification", preview)
+        self.run = engine.operate(self.root, "meta-review", {})
+        meta = self.start("meta_review")
+        mounted = (self.job(meta) / "inputs/experiments.tsv").read_bytes()
+        self.assertLessEqual(len(mounted), 512 * 1024)
+        self.assertIn(b"Earlier rows truncated for preview", mounted.splitlines()[1])
+        self.assertEqual(mounted.splitlines()[-1], preview.splitlines()[-1])
+        self.assertEqual(self.state()["ledgerSha"], sha)
+        self.assertEqual(len(self.ledger()), 6000)
+        self.assertFalse((self.job(self.stage("facts")) / "inputs/experiments.tsv").exists())
+
+    def test_fcfs_ledger_summarizes_reconciled_six_cell_measurements(self):
+        self.initialize(template="fcfs")
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        for kind in ("baseline", "replication"):
+            row = self.start(kind)
+            self.native.finish(self.pilot, row)
+            job = self.job(row)
+            out = job / "out"
+            provenance = (job / "inputs/facts/provenance.json").read_bytes()
+            source = json.loads(provenance)
+            raw = engine.load(out / "results.json")
+            raw.update(source_verified_before_and_after=True, facts_provenance_sha256=digest(provenance),
+                       source_sha256={name: f["sha256"] for name, f in source["files"].items()},
+                       bench_sha256=digest((job / "inputs/plan/bench.py").read_bytes()),
+                       environment={"pinned_commit": source["commit"], "gpu_budget": 0}, cells=[])
+            cases = [("empty_list", None, "urv"), ("missing_batch", None, "urv"), ("missing_single", "ValueError", "urv"),
+                     ("duplicate_input", None, "uv"), ("duplicate_residency_batch", None, "uv"),
+                     ("duplicate_residency_single", None, "uvr")]
+            raw["semantics"] = dict(all_checks_passed=True, generic_replacement_equivalent=False, cases=[
+                dict(case=case, steps=[dict(exception=err, survivor_ids=list(survivors))], final_pop_identity_order_check_passed=True)
+                for case, err, survivors in cases
+            ])
+            for n in (128, 4096):
+                check = dict(length=n - 1, length_check_passed=True, survivor_identity_order_check_passed=True,
+                             pop_identity_order_check_passed=True, target_absent_check_passed=True,
+                             initial_unique_residency_check_passed=True)
+                for position in ("head", "middle", "tail"):
+                    raw["cells"].append(dict(n=n, position=position, warmup_verified=True, all_survivor_checks_passed=True,
+                        warmup=[dict(A=check, B=check)] * 3, pair_checks=[dict(A=check, B=check)] * 15,
+                        pairs=[dict(order=("AB", "BA")[i % 2], a_ns=25000 if n == 4096 else 1000, b_ns=5000 if n == 4096 else 1100)
+                               for i in range(15)]))
+            raw_bytes = engine.encoded(raw)
+            (out / "results.json").write_bytes(raw_bytes)
+            (out / "SHA256SUMS").write_text(digest(raw_bytes) + "  results.json\n")
+            manifest = engine.load(out / "evidence.json")
+            for item in manifest["items"]:
+                item["sha256"] = digest((out / item["path"]).read_bytes())
+            (out / "evidence.json").write_bytes(engine.encoded(manifest))
+            self.advance()
+        entry = self.ledger()[-1]
+        self.assertEqual((entry["stage"], entry["kind"], entry["verdict"]), (row["id"], "baseline", "reconciled"))
+        self.assertEqual(entry["commit"], engine.load(BUNDLE / "experiments/fcfs/provenance.json")["commit"][:12])
+        self.assertEqual(entry["summary"], "90 measured pairs per run. 3 large-queue positions met the template's benefit screen. "
+                         "Small-queue guards met: True. Maximum relative difference: 0.00%.")
+
     def test_single_workflow_copy_and_optional_manifest_preserve_admission(self):
         self.initialize()
         lock = self.pilot.lock()
-        self.assertEqual(lock["capabilities"], [
-            "amend_criteria", "baseline_analysis", "baseline_analysis_followup", "deadlock_triage",
-            "design_arbiter", "design_smoke", "direct_g3_on_clean_pass", "direct_scout_metrics",
-            "meta_review", "optional_text_evidence", "parallel_research", "single_workflow_copy",
-        ])
+        self.assertEqual(lock["capabilities"], sorted(PRE_REV6_CAPABILITIES + REV6_CAPABILITIES))
         self.assertFalse((BUNDLE / "roles/coordinator.md").exists())
         facts = self.start("facts")
         job = self.job(facts)
@@ -1160,7 +1684,7 @@ class CandidateWorkflow(unittest.TestCase):
             rejected = self.seal("implementation")
             self.assertEqual(self.run["phase"], "candidate_checks")
             self.assertEqual(self.run["stages"][-1]["role"], "code_review")
-            self.seal("code_review", rejected=True)
+            rejected_review = self.seal("code_review", rejected=True)
             revision = self.start("implementation")
             self.assert_parent(revision, "previous_candidate", rejected)
             self.assertNotIn("previous_verification", self.assignment(revision)["parents"])
@@ -1177,6 +1701,11 @@ class CandidateWorkflow(unittest.TestCase):
             self.assertEqual(gate["choices"], ["deliver", "revise", "revise_design", "archive"])
             self.assertEqual(gate["analysisStageId"], verified["id"])
             self.assertFalse(any(row["role"] == "assessment" for row in self.run["stages"]))
+            self.assertEqual([(entry["stage"], entry["kind"]) for entry in self.ledger()[-6:]], [
+                (rejected["id"], "candidate"), (rejected_review["id"], "code_review"),
+                (revision["id"], "candidate"), (approved_review["id"], "code_review"),
+                (verified["id"], "verification"), (verified["id"], "clean_delivery"),
+            ])
             handoff = engine.load(self.job(verified) / "out/handoff.json")
             candidate = handoff["candidate_sha"]
             request = {"stageId": verified["id"], "name": "delivery-summary.md"}
@@ -1191,6 +1720,7 @@ class CandidateWorkflow(unittest.TestCase):
             engine.finish_phase(self.root, state, [stage])
             self.assertEqual(stage["artifacts"].count("delivery-summary.md"), 1)
             self.assertEqual(stage["deliverySummarySha"], digest(delivery.encode()))
+            self.assertEqual(sum(r["kind"] == "clean_delivery" for r in state["ledger"]), 1)
             report = self.root / "comparisons" / (verified["id"] + "-delivery.md")
             report.write_text("tampered")
             with self.assertRaisesRegex(ValueError, "delivery summary changed"):
@@ -1202,6 +1732,8 @@ class CandidateWorkflow(unittest.TestCase):
             self.assert_parent(meta_review, "research_external", self.stage("research_external"))
             self.assert_parent(meta_review, "baseline_analysis", self.stage("baseline_analysis"))
             self.assert_parent(meta_review, "candidate_verification", verified)
+            self.assertEqual((self.job(meta_review) / "inputs/experiments.tsv").read_bytes(),
+                             experiment_ledger.read_ledger_bytes(self.state()))
 
     def test_g3_feedback_and_redesign_restart_from_the_base(self):
         self.initialize()
@@ -1220,6 +1752,11 @@ class CandidateWorkflow(unittest.TestCase):
         verified = self.seal("candidate_verification", verification="failed")
         assessment = self.seal("assessment")
         self.assertEqual(assessment["model"], "gpt-6.2-astra")
+        self.assertEqual([(entry["stage"], entry["kind"]) for entry in self.ledger()[-3:]], [
+            (review["id"], "code_review"), (verified["id"], "verification"), (assessment["id"], "assessment"),
+        ])
+        candidate = engine.load(self.job(author) / "out/handoff.json")["candidate_sha"][:12]
+        self.assertEqual(self.ledger()[-1]["commit"], candidate)
         self.assertEqual(self.run["gate"]["choices"], ["revise", "revise_design", "archive"])
         with self.assertRaisesRegex(ValueError, "specify the requested changes"):
             self.decide("revise_design", note="   ")
@@ -1415,6 +1952,8 @@ class CandidateWorkflow(unittest.TestCase):
         for draft in (gemini, opus):
             inputs = self.job(draft) / "inputs"
             self.assertFalse((inputs / "baseline_analysis").exists())
+            self.assertFalse((inputs / "references").exists())
+            self.assertFalse((inputs / "experiments.tsv").exists())
             self.assertNotIn(str(self.workspace), (inputs / "decisions.json").read_text())
         arbiter = self.start("design_arbiter")
         self.assertEqual((arbiter["model"], arbiter["provider"]), ("gpt-6.2-astra", "codex"))
@@ -1423,6 +1962,7 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertEqual(assignment["blind_proposals"]["target_phase"], "design")
         self.assertEqual(assignment["blind_proposals"]["pair"], a["pair"])
         mounted = tree_files(job / "inputs")
+        self.assertEqual({name for name in mounted if name.startswith("references/")}, {"references/arbiter-graft-guide.md"})
         for name, body in [*mounted.items(), ("assignment.json", (job / "assignment.json").read_bytes()),
                            ("prompt", self.pilot.spec_file(arbiter["id"]).with_suffix(".txt").read_bytes())]:
             for marker in (b"gemini_draft", b"opus_draft", a["session"].encode(), b["session"].encode()):
@@ -1440,10 +1980,26 @@ class CandidateWorkflow(unittest.TestCase):
                               ({"preferred": "tie"}, "preferred"),
                               ({"adopted_from_b": []}, "adopted_from_b"),
                               ({"key_divergences": [" "]}, "key_divergences"),
-                              ({"rationale": "x" * 4001}, "rationale")):
+                              ({"rationale": "x" * 4001}, "rationale"),
+                              ({"base_proposal": None}, "needs a base_proposal"),
+                              ({"adopted_from_b": ["one", "two", "three"]}, "one or two non-base grafts"),
+                              ({"preferred": "proposal_a"}, "cannot adopt non-base points"),
+                              ({"preferred": "proposal_a", "adopted_from_b": [], "base_proposal": "proposal_b"},
+                               "base_proposal must match"),
+                              ({"rejected_points": None}, "rejected_points must list"),
+                              ({"rejected_points": ["text"]}, "proposal slot"),
+                              ({"rejected_points": [{"proposal": "proposal_b", "idea": "test", "reason": " "}]},
+                               "nonblank reason")):
             self.native.finish(self.pilot, arbiter, fields=fields)
-            with self.assertRaisesRegex(ValueError, error):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, error):
                 development.validate(assignment, job / "out", self.native.status(arbiter["id"]), self.pilot.store)
+        for fields in (
+            {"adopted_from_b": ["restart check", "fallback check"],
+             "rejected_points": [{"proposal": "proposal_b", "idea": "second state index", "reason": "duplicate ownership"}]},
+            {"preferred": "proposal_a", "adopted_from_b": [], "rejected_points": []},
+        ):
+            self.native.finish(self.pilot, arbiter, fields=fields)
+            self.assertEqual(development.validate(assignment, job / "out", self.native.status(arbiter["id"]), self.pilot.store), {})
         self.seal("design_arbiter")
         state = self.state()
         wrong_arbiter = {**engine.stage_by_id(state, arbiter["id"]), "session": a["session"]}
@@ -1456,6 +2012,8 @@ class CandidateWorkflow(unittest.TestCase):
         inputs = self.job(design) / "inputs"
         self.assertEqual(engine.load(inputs / "arbiter-unblinding.json"), pair["blindSlots"])
         self.assertTrue((inputs / "arbiter/report.md").is_file())
+        self.assertTrue((inputs / "arbiter/handoff.json").is_file())
+        self.assertEqual(set(tree_files(inputs / "references")), {"benchmark-checklist.md", "arbiter-graft-guide.md"})
 
     def test_dual_design_snapshot_and_anonymous_arbitration(self):
         self.check_design_packet_and_arbiter("dual")
@@ -1474,6 +2032,8 @@ class CandidateWorkflow(unittest.TestCase):
         first = self.start("plan")
         self.assert_parent(first, "arbiter", arbiter)
         self.assertTrue((self.job(first) / "inputs/arbiter-unblinding.json").is_file())
+        self.assertEqual(set(tree_files(self.job(first) / "inputs/references")),
+                         {"benchmark-checklist.md", "arbiter-graft-guide.md"})
         self.seal("plan")
         review = self.seal("review")
         baseline = self.seal("baseline")
@@ -1670,7 +2230,8 @@ class CandidateWorkflow(unittest.TestCase):
             self.develop()
             (self.workspace / "item.py").write_text("uncommitted edit on the SSH source")
             deliver("design")
-            reviewer = self.seal("design_review", rejected=True)
+            reviewer = self.seal("design_review", rejected=True, fields={"findings": [execution_proof()]},
+                                 smoke_log={"commands": [{"command": SMOKE_COMMAND, "rc": 2}]})
             self.assertFalse((self.pilot.store / "remote-verifications" / (reviewer["id"] + ".json")).exists())
             self.assertEqual(self.run["phase"], "design")
             design = deliver("design")
