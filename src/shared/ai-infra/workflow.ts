@@ -233,6 +233,8 @@ export type AiInfraApi = {
   preflight(input: AiInfraPreflightRequest): Promise<AiInfraPreflight>
   create(input: AiInfraCreate): Promise<AiInfraRun>
   advance(id: string): Promise<AiInfraRun>
+  pause(id: string): Promise<AiInfraRun>
+  resume(id: string): Promise<AiInfraRun>
   decide(id: string, input: AiInfraDecision): Promise<AiInfraRun>
   distillLessons(id: string): Promise<AiInfraRun>
   readArtifact(id: string, stageId: string, name: string): Promise<string>

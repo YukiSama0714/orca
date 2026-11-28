@@ -1,0 +1,121 @@
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { AiInfraRun } from '../../../shared/ai-infra/workflow'
+import {
+  advanceWorkflow,
+  pauseWorkflow,
+  resumeWorkflow,
+  resumeWorkflowMonitor
+} from '../workflow-service'
+
+const fixture = vi.hoisted(() => ({
+  directory: '',
+  engine: vi.fn<(script: string, args: string[]) => Promise<AiInfraRun>>()
+}))
+vi.mock('../workflow-process', () => ({
+  workflowProfileDirectory: () => fixture.directory,
+  runWorkflowProgram: fixture.engine
+}))
+vi.mock('../workflow-coordinator', () => ({}))
+
+let run: AiInfraRun
+let view: string
+
+beforeEach(async () => {
+  fixture.directory = await mkdtemp(join(tmpdir(), 'orca-workflow-pause-'))
+  fixture.engine.mockReset()
+  run = {
+    id: randomUUID(),
+    workspaceId: 'workspace',
+    goal: 'Run the experiment',
+    phase: 'research',
+    status: 'running',
+    updatedAt: '2026-11-28T00:00:00.000Z',
+    location: 'local',
+    stages: []
+  }
+  const root = join(fixture.directory, run.id)
+  await mkdir(root)
+  view = join(root, 'view.json')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+})
+
+afterEach(async () => {
+  vi.useRealTimers()
+  await rm(fixture.directory, { recursive: true, force: true })
+})
+
+it('cancels both the pending poll and the poll scheduled by an in-flight advance', async () => {
+  const collecting = Promise.withResolvers<void>()
+  const finishCollect = Promise.withResolvers<void>()
+  const pausing = Promise.withResolvers<void>()
+  const finishPause = Promise.withResolvers<void>()
+  fixture.engine.mockImplementation(async (_script, [, , action]) => {
+    if (action === 'collect') {
+      collecting.resolve()
+      await finishCollect.promise
+    }
+    if (action === 'pause') {
+      pausing.resolve()
+      await finishPause.promise
+      return { ...run, status: 'paused' }
+    }
+    return run
+  })
+  await resumeWorkflowMonitor()
+  expect(vi.getTimerCount()).toBe(1)
+  const advancing = advanceWorkflow(run.id)
+  await collecting.promise
+  const pause = pauseWorkflow(run.id)
+  try {
+    expect(vi.getTimerCount()).toBe(0)
+    finishCollect.resolve()
+    await advancing
+    await pausing.promise
+    expect(vi.getTimerCount()).toBe(0)
+    finishPause.resolve()
+    await expect(pause).resolves.toMatchObject({ status: 'paused' })
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(JSON.parse(await readFile(view, 'utf8'))).toMatchObject({ status: 'paused' })
+  } finally {
+    finishCollect.resolve()
+    finishPause.resolve()
+    await Promise.allSettled([advancing, pause])
+  }
+})
+
+it('publishes the resumed view before collecting on the next timer tick', async () => {
+  const collecting = Promise.withResolvers<void>()
+  await writeFile(view, JSON.stringify({ ...run, status: 'paused' }))
+  fixture.engine.mockImplementation(async (_script, [, , action]) => {
+    if (action === 'resume') {
+      return run
+    }
+    if (action === 'collect') {
+      collecting.resolve()
+      return { ...run, status: 'awaiting_decision' }
+    }
+    throw new Error(`Unexpected engine action: ${action}`)
+  })
+
+  await expect(resumeWorkflow(run.id)).resolves.toMatchObject({ status: 'running' })
+  expect(JSON.parse(await readFile(view, 'utf8'))).toMatchObject({ status: 'running' })
+  expect(vi.getTimerCount()).toBe(1)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(vi.getTimerCount()).toBe(0)
+  await collecting.promise
+  await expect(advanceWorkflow(run.id)).resolves.toMatchObject({ status: 'awaiting_decision' })
+})
+
+it('recovers a persisted pause on startup even when the cached view says running', async () => {
+  await writeFile(view, JSON.stringify(run))
+  fixture.engine.mockResolvedValueOnce({ ...run, status: 'paused' })
+
+  await resumeWorkflowMonitor()
+  expect(JSON.parse(await readFile(view, 'utf8'))).toMatchObject({ status: 'paused' })
+  expect(vi.getTimerCount()).toBe(0)
+})

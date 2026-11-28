@@ -107,7 +107,12 @@ async function recoverView(id: string): Promise<AiInfraRun> {
   }
 }
 
-function schedule(run: AiInfraRun) {
+function clearTimer(id: string) {
+  clearTimeout(timers.get(id))
+  timers.delete(id)
+}
+
+function schedule(run: AiInfraRun, delayMs?: number) {
   if (run.status !== 'running' || quitting || timers.has(run.id)) {
     return
   }
@@ -120,7 +125,7 @@ function schedule(run: AiInfraRun) {
         reportFailures.set(run.id, errorMessage(error))
       })
     },
-    pollingReceiptsOnly ? 30_000 : 5000
+    delayMs ?? (pollingReceiptsOnly ? 30_000 : 5000)
   )
   timer.unref()
   timers.set(run.id, timer)
@@ -251,6 +256,18 @@ function queueMutation(id: string, operation: () => Promise<AiInfraRun>) {
   return trackMutation(id, (pending.get(id) ?? Promise.resolve()).then(operation))
 }
 
+export function pauseWorkflow(id: string) {
+  clearTimer(id)
+  return queueMutation(id, () => {
+    clearTimer(id)
+    return updateWorkflowView(id, 'pause')
+  })
+}
+
+export function resumeWorkflow(id: string) {
+  return queueMutation(id, () => updateWorkflowView(id, 'resume', undefined, 0))
+}
+
 export function decideWorkflow(id: string, input: AiInfraDecision) {
   return queueMutation(id, () => applyDecision(id, input))
 }
@@ -283,11 +300,11 @@ async function applyDecision(id: string, input: AiInfraDecision) {
   return updateWorkflowView(id, 'decide', input)
 }
 
-async function updateWorkflowView(id: string, action: string, input?: unknown) {
+async function updateWorkflowView(id: string, action: string, input?: unknown, delayMs?: number) {
   const run = aiInfraRun.parse(await engine(id, action, input))
   await saveView(run)
   reportFailures.delete(id)
-  schedule(run)
+  schedule(run, delayMs)
   return run
 }
 

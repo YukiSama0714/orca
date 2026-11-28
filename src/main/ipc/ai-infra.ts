@@ -13,6 +13,8 @@ import {
   listWorkflows,
   getWorkflow,
   advanceWorkflow,
+  pauseWorkflow,
+  resumeWorkflow,
   decideWorkflow,
   distillWorkflowLessons,
   readWorkflowArtifact,
@@ -43,6 +45,8 @@ export function registerAiInfraHandlers() {
       (await inspectLocalCoordinator(aiInfraPreflightRequest.parse(input), 'preflight')).preflight
   )
   handle('advance', (id) => advanceWorkflow(z.uuid().parse(id)))
+  handle('pause', (id) => pauseWorkflow(z.uuid().parse(id)))
+  handle('resume', (id) => resumeWorkflow(z.uuid().parse(id)))
   handle('create', (input) => createWorkflow(aiInfraCreate.parse(input)))
   handle('probe', (target) => probeExperimentTarget(aiInfraSsh.parse(target)))
   handle('decide', (id, input) => decideWorkflow(z.uuid().parse(id), aiInfraDecision.parse(input)))
