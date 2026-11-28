@@ -10,7 +10,8 @@ import uuid
 
 from admission import safe_file
 from materials import digest, immutable, tree_files
-from native_driver import model_route, NativeDriver, load, result_or_raise, save
+from native_driver import NativeDriver, load, result_or_raise, save
+from stage_catalog import model_route
 from ssh_target import destination, remote_path, ssh_argv
 from strict_endpoint import approved_outputs, boot_id, dircheck, packed, require, unpack
 

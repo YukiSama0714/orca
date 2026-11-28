@@ -9,13 +9,7 @@ import subprocess
 import uuid
 
 from materials import digest, immutable
-
-MODELS = {
-    "gemini": ("antigravity", "gemini-4-neon"),
-    "opus": ("claude", "claude-opus-5-5"),
-    "sol": ("codex", "gpt-6.2-sol"),
-    "astra": ("codex", "gpt-6.2-astra"),
-}
+from stage_catalog import MODELS, model_route
 
 SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
@@ -44,19 +38,6 @@ def dispatch_session(dispatch):
             return "orca_session_id:" + matched[1]
         return None
     return "orca_session_id:" + pane[1] if pane else None
-
-
-def model_route(meta, route):
-    provider, model = MODELS[route]
-    if route != "opus":
-        return provider, model
-    provider = meta.get("opusProvider", provider)
-    if provider not in ("claude", "antigravity"):
-        raise ValueError("Unrecognized Opus provider")
-    selected = meta.get("opusModel", model)
-    if selected != model and (provider, selected) != ("claude", "opus"):
-        raise ValueError("Unsupported Opus model selection")
-    return provider, selected
 
 
 def load(path):

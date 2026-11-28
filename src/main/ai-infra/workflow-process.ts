@@ -5,6 +5,11 @@ import { devCliLauncherPath } from '../cli/installation/cli-install-constants'
 import { getBundledLauncherPath } from '../cli/packaged-assets/bundled-cli-launcher-path'
 import { mainProcessState } from '../startup/main-process-state'
 
+export function workflowResourcePath(...segments: string[]): string {
+  const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources')
+  return join(resources, 'ai-infra', ...segments)
+}
+
 export async function runWorkflowProgram(
   script: string,
   args: string[],
@@ -26,10 +31,9 @@ export async function runWorkflowProgram(
   env.ORCA_CLI_COMMAND = launcher
   env.ORCA_USER_DATA_PATH = userData
   env.ORCA_BACKGROUND_LAUNCH = '1'
-  const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources')
   const res = await runProcess({
     program: 'python3',
-    args: ['-I', '-B', join(resources, 'ai-infra', script), ...args],
+    args: ['-I', '-B', workflowResourcePath(script), ...args],
     env,
     input: JSON.stringify(input),
     timeoutMs: 210_000,

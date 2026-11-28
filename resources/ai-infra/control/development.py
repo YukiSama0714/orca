@@ -8,82 +8,9 @@ from pathlib import Path
 import review_verdict
 from admission import require, safe_file
 from evidence import MANIFEST
+from stage_catalog import BASELINE_KINDS, BUSINESS_REVIEWS, META_REVIEW_PARENTS, REVIEWED, ROLES
 
-META_REVIEW_PARENTS = (
-    "research", "research_codebase", "research_external", "metrics", "baseline_analysis",
-    "deadlock_triage", "assessment", "candidate_verification", "supplement",
-)
-ROLES = {
-    "facts": ("gemini", "facts", {}, []),
-    "research_codebase": ("sol", "research-codebase", {}, []),
-    "research_external": ("gemini", "research-external", {}, []),
-    "meta_review": ("gemini", "meta-review", {}, []),
-    "gemini_draft": ("gemini", "independent-proposal", {}, []),
-    "opus_draft": ("opus", "independent-proposal", {}, []),
-    "design_arbiter": ("astra", "design-arbiter", {}, []),
-    "baseline_analysis": (
-        "astra", "baseline-analysis",
-        {"plan": "plan", "baseline": "baseline", "replication": "replication", "metrics": "metrics"}, [],
-    ),
-    "design": (
-        "opus",
-        "implementation-plan",
-        {"baseline": "baseline", "replication": "replication", "metrics": "metrics"},
-        ["verify.py"],
-    ),
-    "design_review": ("astra", "implementation-plan-review", {"design": "design"}, []),
-    "implementation": (
-        "sol",
-        "implementation",
-        {"design": "design", "approval": "design_review"},
-        ["candidate.patch"],
-    ),
-    "code_review": (
-        "astra",
-        "code-review",
-        {
-            "candidate": "implementation",
-            "design": "design",
-            "approval": "design_review",
-        },
-        [],
-    ),
-    "candidate_verification": (
-        "sol",
-        "candidate-verification",
-        {
-            "candidate": "implementation",
-            "baseline": "baseline",
-            "plan": "plan",
-            "approval": "review",
-            "design": "design",
-            "design_approval": "design_review",
-        },
-        [],
-    ),
-    "assessment": (
-        "astra",
-        "assessment",
-        {
-            "candidate": "implementation",
-            "code_review": "code_review",
-            "verification": "candidate_verification",
-        },
-        [],
-    ),
-    "supplement": (
-        "astra",
-        "assessment",
-        {"baseline": "baseline", "replication": "replication", "metrics": "metrics"},
-        [],
-    ),
-    "deadlock_triage": ("gemini", "deadlock-triage", {}, []),
-}
-REQUIRED = {kind: () for kind in ROLES}
-REQUIRED["implementation"] = ("candidate-patch",)
-REQUIRED["candidate_verification"] = ("verification-log",)
-REVIEWED = {"design_review": "design", "code_review": "candidate"}
-BUSINESS_REVIEWS = {"review": "plan", **REVIEWED}
+
 def git(path, *args):
     result = subprocess.run(
         ["git", "-C", str(path), *args],
@@ -144,7 +71,7 @@ def checkout(path, source, revision, *, preserve_candidates=()):
 def validate(spec, work, done, store):
     """Check development receipts against the same immutable candidate and actual author."""
     kind = spec["kind"]
-    if kind not in ROLES:
+    if kind in BASELINE_KINDS or kind not in ROLES:
         return {}
     hand = json.loads(safe_file(work, "handoff.json").read_bytes())
     if kind in ("deadlock_triage", "baseline_analysis"):

@@ -2,7 +2,11 @@ import { Check, Circle, CircleDot, Minus, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslate, type Translate } from '@/i18n/use-translate'
 import { cn } from '@/lib/class-names'
-import type { AiInfraRun, AiInfraStage } from '../../../../shared/ai-infra/workflow'
+import {
+  activeWorkflowStages,
+  type AiInfraRun,
+  type AiInfraStage
+} from '../../../../shared/ai-infra/workflow'
 import { workflowLabel } from './ai-infra-label'
 
 const milestones = ['facts', 'research', 'G1', 'baseline', 'G2', 'development', 'G3'] as const
@@ -102,14 +106,7 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
   const endedEarly = run.status === 'stopped' || run.status === 'archived'
   const index = current ? route.indexOf(current) : -1
   const done = run.status === 'completed' ? route.length : Math.max(0, index)
-  const activeWorkers =
-    endedEarly || run.status === 'completed'
-      ? []
-      : run.stages.filter(
-          (stage) =>
-            (stage.status === 'running' || stage.status === 'ready') &&
-            (run.phase !== 'meta_review' || stage.role === 'meta_review')
-        )
+  const activeWorkers = activeWorkflowStages(run)
 
   return (
     <section className="@container space-y-3 rounded-lg border border-border p-4">

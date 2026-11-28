@@ -49,6 +49,7 @@ export const aiInfraRun = lazyZodSchema(() =>
     goal: z.string(),
     status: z.string(),
     phase: z.string(),
+    designRoute: z.enum(routes).optional(),
     updatedAt: z.string(),
     location: z.string(),
     error: z.string().optional(),
@@ -114,6 +115,19 @@ export type AiInfraStage = AiInfraRun['stages'][number]
 export type AiInfraCreate = z.infer<typeof aiInfraCreate>
 export type AiInfraSsh = z.infer<typeof aiInfraSsh>
 export type AiInfraDecision = z.infer<typeof aiInfraDecision>
+
+export function activeWorkflowStages(
+  run: Pick<AiInfraRun, 'status' | 'phase' | 'stages'>
+): AiInfraStage[] {
+  if (run.status === 'completed' || run.status === 'stopped' || run.status === 'archived') {
+    return []
+  }
+  return run.stages.filter(
+    (stage) =>
+      (stage.status === 'ready' || stage.status === 'running') &&
+      (run.phase !== 'meta_review' || stage.role === 'meta_review')
+  )
+}
 
 export const aiInfraTaskContext = lazyZodSchema(() =>
   z.object({ prompt: z.string(), materials: z.array(z.string()) })

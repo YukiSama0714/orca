@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import {
+  activeWorkflowStages,
   aiInfraRun,
   aiInfraTaskContext,
   aiInfraIsolatedChatPage,
@@ -90,11 +91,7 @@ function schedule(run: AiInfraRun) {
   if (run.status !== 'running' || quitting || timers.has(run.id)) {
     return
   }
-  const active = run.stages.filter(
-    (stage) =>
-      (stage.status === 'ready' || stage.status === 'running') &&
-      (run.phase !== 'meta_review' || stage.role === 'meta_review')
-  )
+  const active = activeWorkflowStages(run)
   const pollingReceiptsOnly = active.length > 0 && active.every((stage) => stage.wait)
   const timer = setTimeout(
     () => {
@@ -241,14 +238,14 @@ async function applyDecision(id: string, input: AiInfraDecision) {
     input.decision === 'approve' ||
     input.decision === 'develop'
   ) {
-    const selection = z
-      .object({ designRoute: z.string() })
-      .parse(JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8')))
-    if (
-      input.designRoute === 'strict' ||
-      input.gate === 'isolation' ||
-      (!input.designRoute && selection.designRoute === 'strict')
-    ) {
+    const designRoute =
+      input.designRoute ??
+      (await cachedView(id)).designRoute ??
+      z
+        .object({ designRoute: z.string() })
+        .parse(JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8')))
+        .designRoute
+    if (designRoute === 'strict' || input.gate === 'isolation') {
       await freezeStrictPair(
         runDirectory(id),
         input.gate === 'isolation' && input.decision === 'retry'

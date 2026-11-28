@@ -12,25 +12,11 @@ import tempfile
 import evidence
 import dispatch_lineage
 import review_verdict
-
-SMOKE_AUTHORS = {"plan": "bench.py", "design": "verify.py"}
-SMOKE_REVIEWERS = {"review": "plan", "design_review": "design"}
-MEASUREMENT_KINDS = ("baseline", "replication", "candidate_verification")
-
-
-def remote_kind(kind, design_smoke):
-    return kind in ("plan", "review", *MEASUREMENT_KINDS) or (
-        design_smoke and kind in ("design", "design_review")
-    )
-
-
-class Rejected(ValueError):
-    pass
-
-
-def require(condition, message):
-    if not condition:
-        raise Rejected(message)
+from stage_catalog import (
+    BASELINE_KINDS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
+    SMOKE_AUTHORS, SMOKE_REVIEWERS, Rejected, remote_kind, require, research_dependencies,
+    stage_parent_kinds,
+)
 
 
 def encode(obj):
@@ -166,50 +152,18 @@ def check_plan_revision(refs, parents):
     )), "approved plan revision requires baseline and replication of that plan")
 
 
-def research_dependencies(parents):
-    if "research" in parents:
-        require(not {"codebase", "external"} & parents.keys(), "research and scout inputs cannot be mixed")
-        return {"research": "research"}
-    require({"codebase", "external"} <= parents.keys(), "requires both research scouts")
-    return {"codebase": "research_codebase", "external": "research_external"}
-
-
 def preflight(store, spec, session=None, *, require_reserved=False):
     identity(spec["stage"])
     evidence.contract(spec)
     anchor_for(store,spec)
     require(spec["kind"] and isinstance(spec["kind"], str), "missing stage kind")
     parents = checked_parents(store,spec)
-    kinds = dict(spec.get("requires",{}))
-    if spec["kind"] == "review":
-        kinds["plan"] = "plan"
-    if spec["kind"] in ("baseline", "replication"):
-        kinds.update(plan="plan", approval="review")
-    if spec["kind"] == "replication":
-        kinds["baseline"] = "baseline"
-    if spec["kind"] == "research":
-        for alias in ("codebase", "external"):
-            if alias in parents:
-                kinds[alias] = "research_" + alias
-    if spec["kind"] in ("metrics", "plan") or (
-        spec["kind"] == "design_arbiter" and spec.get("blind_proposals", {}).get("target_phase") == "plan"
-    ):
-        kinds.update(research_dependencies(parents))
-        if spec["kind"] != "metrics":
-            kinds["metrics"] = "metrics"
-    if spec["kind"] == "meta_review":
-        from development import META_REVIEW_PARENTS
-        require(set(parents) <= set(META_REVIEW_PARENTS), "unapproved meta-review dependency")
-        kinds.update({alias: alias for alias in parents})
-    if spec["kind"] in ("plan", "design"):
-        for alias, kind in (("arbiter", "design_arbiter"), ("baseline_analysis", "baseline_analysis")):
-            if alias in parents:
-                kinds[alias] = kind
+    kinds = stage_parent_kinds(spec, parents)
     for name,kind in kinds.items():
         require(name in parents and parents[name]["kind"] == kind, "missing or wrong dependency: "+name)
     previous = parents.get("previous_review")
     if previous and spec["kind"] in ("review", "plan"):
-        predecessor = "previous_plan" if spec["kind"] == "plan" else "previous_review"
+        predecessor = FOLLOW_PREDECESSORS[spec["kind"]]
         route = "revision_predecessor" if "technical_repair" in spec else "continue_from"
         require(spec.get(route) == predecessor, "revision must keep its original follow-up chain")
     if spec["kind"] == "plan" and (previous or "previous_plan" in parents):
@@ -244,7 +198,10 @@ def preflight(store, spec, session=None, *, require_reserved=False):
     return {"stage":spec["stage"], "kind":spec["kind"], "status":"admitted", "checked_parents":sorted(parents)}
 
 
-def freeze(store, spec, work, done):
+def freeze(store, spec, work, done, *, stage_validator=None):
+    if spec["kind"] not in BASELINE_KINDS:
+        require(stage_validator is not None, "missing stage validator for " + spec["kind"])
+
     fields=("run","stage","task","dispatch","session","outcome","message_id","completed")
     require(all(done.get(k) for k in fields), "native completion missing identity or evidence")
     require(done["completed"] is True and done["outcome"] == "succeeded", "native task did not complete successfully")
@@ -350,9 +307,8 @@ def freeze(store, spec, work, done):
         for field in ("technical_repair", "measurement_source"):
             if field in spec:
                 record[field]=spec[field]
-        if spec["kind"] not in ("research","metrics","plan","review","baseline","replication"):
-            import development
-            record.update(development.validate(spec,new/"files",done,store))
+        if kind not in BASELINE_KINDS:
+            record.update(stage_validator(spec, new / "files", done, store))
         data=encode(record)
         (new/"receipt.json").write_bytes(data)
         target=store/"stages"/spec["stage"]

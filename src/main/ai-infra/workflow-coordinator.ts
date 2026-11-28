@@ -1,5 +1,8 @@
+import { readFile } from 'node:fs/promises'
+import { z } from 'zod'
 import { finishedListingIds } from '../../shared/agent-session/options/model-catalog/structured-agent-session-listing-verified-ids'
 import { listedModelDescribing } from '../../shared/agent-session/options/model-catalog/structured-agent-session-listed-model'
+import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
 import {
   decideWorkerStartMode,
   readWorkerStartModeSettings,
@@ -9,41 +12,44 @@ import { mainProcessState } from '../startup/main-process-state'
 import { resolveOrchestrationCaller } from '../runtime/rpc/methods/orchestration/runs/run-scope'
 import { createBoundRun } from '../runtime/rpc/methods/orchestration/runs/runs'
 import { AGENT_MODEL_CATALOG_PICKER_WAIT_MS } from '../native-chat/agent-model-catalog/agent-model-catalog-listing-waiters'
+import { workflowResourcePath } from './workflow-process'
+
+const modelRoutes = lazyZodSchema(() => {
+  const route = z.strictObject({
+    provider: z.enum(['antigravity', 'claude', 'codex']),
+    model: z.string().min(1),
+    roles: z.string().min(1)
+  })
+  return z.strictObject({
+    gemini: route,
+    opus: route.extend({
+      providerModels: z.strictObject({
+        claude: z.string().min(1),
+        antigravity: z.string().min(1)
+      })
+    }),
+    sol: route,
+    astra: route
+  })
+})
 
 export async function prepareLocalCoordinator(
   workspaceId: string,
   opusProvider: 'antigravity' | 'claude'
 ) {
-  const routes = new Map<'antigravity' | 'claude' | 'codex', { id: string; roles: string }[]>([
-    [
-      'antigravity',
-      [
-        {
-          id: 'gemini-4-neon',
-          roles: 'Shared facts, research, independent design, triage and meta-review'
-        }
-      ]
-    ],
-    [
-      'codex',
-      [
-        {
-          id: 'gpt-6.2-astra',
-          roles:
-            'Scout synthesis and metrics, proposal arbitration, baseline analysis, review and assessment'
-        },
-        {
-          id: 'gpt-6.2-sol',
-          roles: 'Codebase research, FCFS metrics, implementation and verification'
-        }
-      ]
-    ]
-  ])
-  const opusModel = opusProvider === 'claude' ? 'opus' : 'claude-opus-5-5'
-  routes.set(opusProvider, [
-    ...(routes.get(opusProvider) ?? []),
-    { id: opusModel, roles: 'Baseline and implementation design' }
-  ])
+  const { gemini, opus, astra, sol } = modelRoutes.parse(
+    JSON.parse(await readFile(workflowResourcePath('model-routes.json'), 'utf8'))
+  )
+  const opusModel = opus.providerModels[opusProvider]
+  const routes = new Map<typeof gemini.provider, { id: string; roles: string }[]>()
+  for (const { provider, model, roles } of [
+    gemini,
+    astra,
+    sol,
+    { ...opus, provider: opusProvider, model: opusModel }
+  ]) {
+    routes.set(provider, [...(routes.get(provider) ?? []), { id: model, roles }])
+  }
   const runtime = mainProcessState.core.runtime
   if (!runtime) {
     throw new Error('The local Orca_plus runtime is unavailable.')

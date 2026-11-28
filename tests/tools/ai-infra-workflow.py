@@ -2,6 +2,7 @@ from pathlib import Path
 from contextlib import closing
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import admission
 import development
 import plan_head
 import remote_experiment
+import stage_catalog
 import strict_pair
 from native_driver import NativeDriver, model_route, save
 from pilot import Pilot, has_capability
@@ -30,6 +32,71 @@ VERIFY_SMOKE = (
     "    json.dump(dict(mode='smoke', status='complete', "
     "identity={key:args['--'+key] for key in ('run','task','dispatch')}), out)\n"
 )
+
+
+class StageCatalogInvariants(unittest.TestCase):
+    def test_evidence_contract_and_cli_work_with_only_the_standalone_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            job = Path(temporary)
+            shutil.copyfile(BUNDLE / "tooling/evidence.py", job / "evidence.py")
+            subprocess.run(
+                [sys.executable, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import evidence
+assert evidence.required_ids("implementation") == ["candidate-patch"]
+assert evidence.required_ids("candidate_verification") == ["verification-log"]
+assert "pilot" not in sys.modules and "stage_catalog" not in sys.modules
+""", str(job)],
+                cwd=job, check=True, timeout=15,
+            )
+            out = job / "out"
+            out.mkdir()
+            (out / "candidate.patch").write_bytes(b"patch")
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "evidence.py", "create", "--work", "out",
+                 "--item", "candidate-patch=candidate.patch"],
+                cwd=job, check=True, capture_output=True, text=True, timeout=15,
+            )
+            self.assertIn("evidence:candidate-patch", result.stdout)
+            self.assertEqual(json.loads((out / "evidence.json").read_bytes()), {
+                "version": 1,
+                "items": [{
+                    "id": "candidate-patch", "path": "candidate.patch",
+                    "sha256": "a4895eb44afc336fecbba6e520cd67e178dace0276655d102fceffa8e5f70570",
+                }],
+            })
+
+    def test_tooling_imports_without_control_and_freeze_requires_a_validator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            subprocess.run(
+                [sys.executable, "-I", "-B", "-c", """
+from pathlib import Path
+import sys
+tooling = Path(sys.argv[1])
+sys.path.insert(0, str(tooling))
+import admission
+import stage_catalog
+control = tooling.parent / "control"
+assert str(control) not in sys.path
+assert not any(Path(module.__file__).resolve().is_relative_to(control)
+               for module in tuple(sys.modules.values()) if getattr(module, "__file__", None))
+try:
+    admission.freeze(Path("store"), {"kind": "implementation"}, Path("out"), {})
+except ValueError as error:
+    assert str(error) == "missing stage validator for implementation"
+else:
+    raise AssertionError("development freeze accepted a missing validator")
+""", str(BUNDLE / "tooling")],
+                cwd=temporary, check=True, timeout=15,
+            )
+
+    def test_model_routes_match_the_bundle(self):
+        routes = json.loads((BUNDLE / "model-routes.json").read_bytes())
+        self.assertEqual(set(routes), {"gemini", "opus", "sol", "astra"})
+        self.assertEqual(stage_catalog.MODELS, {
+            name: (route["provider"], route["model"]) for name, route in routes.items()
+        })
 
 
 class Recorder:
@@ -740,7 +807,7 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertFalse(self.run["canDistillLessons"])
         return worker
 
-    def approve_topic(self, research=None, *, codebase_report=None):
+    def approve_topic(self, research=None, *, codebase_report=None, **decision):
         self.seal("facts")
         self.decide("confirm")
         if self.run["stages"][-1]["role"] == "research_external":
@@ -750,7 +817,14 @@ class CandidateWorkflow(unittest.TestCase):
             self.seal("research", draft=research)
             research = None
         self.seal("metrics", draft=research)
-        self.decide("approve", criteria="Preserve cancellation semantics")
+        self.decide("approve", criteria="Preserve cancellation semantics", **decision)
+
+    def test_status_reports_design_route_after_g1_switch(self):
+        self.initialize(designRoute="single")
+        self.assertEqual(engine.operate(self.root, "status", {})["designRoute"], "single")
+        self.approve_topic(designRoute="strict")
+        self.assertEqual(self.run["phase"], "isolation")
+        self.assertEqual(engine.operate(self.root, "status", {})["designRoute"], "strict")
 
     def measure(self, **analysis_fields):
         self.seal("baseline")
@@ -790,11 +864,11 @@ class CandidateWorkflow(unittest.TestCase):
         done = {**self.native.status(facts["id"]), "completed": True, "message_id": "fixture"}
         self.native.finish(self.pilot, facts, draft='[Dangling](proof/absent.txt "evidence:absent")')
         with self.assertRaisesRegex(ValueError, "undelivered file"):
-            admission.freeze(self.pilot.store, spec, job / "out", done)
+            admission.freeze(self.pilot.store, spec, job / "out", done, stage_validator=development.validate)
         self.native.finish(self.pilot, facts, attachment=b"observation")
         (job / "out/proof/observation.txt").write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "wrong frozen bytes"):
-            admission.freeze(self.pilot.store, spec, job / "out", done)
+            admission.freeze(self.pilot.store, spec, job / "out", done, stage_validator=development.validate)
         self.native.finish(self.pilot, facts, attachment=b"observation")
         self.advance()
         self.assertIn("evidence.json", self.stage("facts")["artifacts"])

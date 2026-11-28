@@ -11,6 +11,12 @@ REQUIRED = {
     "research": (), "metrics": (), "plan": ("author-smoke", "command-check"),
     "review": ("reviewer-smoke",), "baseline": ("raw-results", "run-checksums"),
     "replication": ("raw-results", "run-checksums"),
+    "facts": (), "research_codebase": (), "research_external": (), "meta_review": (),
+    "gemini_draft": (), "opus_draft": (), "design_arbiter": (), "baseline_analysis": (),
+    "design": (), "design_review": (), "code_review": (), "assessment": (),
+    "supplement": (), "deadlock_triage": (),
+    "implementation": ("candidate-patch",),
+    "candidate_verification": ("verification-log",),
 }
 ID = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
