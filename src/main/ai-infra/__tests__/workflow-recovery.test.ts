@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as WindowsCredentialFileIo from '../../../shared/secure-storage/windows-credential-file-io'
-import { aiInfraDecision, type AiInfraRun } from '../../../shared/ai-infra/workflow'
+import { aiInfraDecision, aiInfraRun, type AiInfraRun } from '../../../shared/ai-infra/workflow'
 import {
   advanceWorkflow,
   getWorkflow,
@@ -13,22 +13,39 @@ import {
   resumeWorkflowMonitor
 } from '../workflow-service'
 
-const fixture = vi.hoisted(() => ({
-  userData: '',
-  directory: '',
-  engine:
-    vi.fn<
-      (
-        script: string,
-        args: string[],
-        input?: unknown
-      ) => Promise<AiInfraRun | { uninitialized: true }>
-    >(),
-  rename: vi.fn<typeof FsPromises.rename>()
-}))
+const fixture = vi.hoisted(
+  (): {
+    userData: string
+    directory: string
+    engine: ReturnType<
+      typeof vi.fn<
+        (
+          script: string,
+          args: string[],
+          input?: unknown
+        ) => Promise<AiInfraRun | { uninitialized: true }>
+      >
+    >
+    rename: ReturnType<typeof vi.fn<typeof FsPromises.rename>>
+    actualRename?: typeof FsPromises.rename
+  } => ({
+    userData: '',
+    directory: '',
+    engine:
+      vi.fn<
+        (
+          script: string,
+          args: string[],
+          input?: unknown
+        ) => Promise<AiInfraRun | { uninitialized: true }>
+      >(),
+    rename: vi.fn<typeof FsPromises.rename>()
+  })
+)
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>()
+  fixture.actualRename = actual.rename
   fixture.rename.mockImplementation(actual.rename)
   return { ...actual, rename: fixture.rename }
 })
@@ -88,8 +105,10 @@ describe('workflow crash recovery and atomic view persistence', () => {
     fixture.userData = await mkdtemp(join(await realpath(tmpdir()), 'orca-workflow-recovery-'))
     fixture.directory = join(fixture.userData, 'profiles', 'local', 'ai-infra')
     fixture.engine.mockReset()
-    const actualFs = await vi.importActual<typeof FsPromises>('node:fs/promises')
-    fixture.rename.mockReset().mockImplementation(actualFs.rename)
+    fixture.rename.mockReset()
+    if (fixture.actualRename) {
+      fixture.rename.mockImplementation(fixture.actualRename)
+    }
     run = makeRun()
     root = join(fixture.directory, run.id)
     await mkdir(root, { recursive: true, mode: 0o700 })
@@ -116,7 +135,7 @@ describe('workflow crash recovery and atomic view persistence', () => {
       allowUninitialized: true
     })
 
-    const onDisk = JSON.parse(await readFile(viewPath, 'utf8')) as AiInfraRun
+    const onDisk = aiInfraRun.parse(JSON.parse(await readFile(viewPath, 'utf8')))
     expect(onDisk).toMatchObject({
       id: run.id,
       status: 'recovery_required',
@@ -179,7 +198,7 @@ describe('workflow crash recovery and atomic view persistence', () => {
     expect(resumed.recoveryReason).toBeUndefined()
     expect(vi.getTimerCount()).toBe(1)
 
-    const persistedAfterResume = JSON.parse(await readFile(viewPath, 'utf8')) as AiInfraRun
+    const persistedAfterResume = aiInfraRun.parse(JSON.parse(await readFile(viewPath, 'utf8')))
     expect(persistedAfterResume.status).toBe('running')
     expect(persistedAfterResume.recoveryRequired).toBeUndefined()
     expect(persistedAfterResume.recoveryReason).toBeUndefined()
@@ -196,7 +215,7 @@ describe('workflow crash recovery and atomic view persistence', () => {
     expect(advanced.recoveryReason).toBeUndefined()
     expect(vi.getTimerCount()).toBe(0)
 
-    const persistedAfterAdvance = JSON.parse(await readFile(viewPath, 'utf8')) as AiInfraRun
+    const persistedAfterAdvance = aiInfraRun.parse(JSON.parse(await readFile(viewPath, 'utf8')))
     expect(persistedAfterAdvance.status).toBe('awaiting_decision')
     expect(persistedAfterAdvance.recoveryRequired).toBeUndefined()
     expect(persistedAfterAdvance.recoveryReason).toBeUndefined()

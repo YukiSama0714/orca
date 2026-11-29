@@ -124,9 +124,11 @@ function expectPublicError(fn: () => unknown, code: string): PublicError {
   try {
     fn()
   } catch (error) {
-    expect(error).toBeInstanceOf(PublicError)
-    expect((error as PublicError).code).toBe(code)
-    return error as PublicError
+    if (!(error instanceof PublicError)) {
+      throw error
+    }
+    expect(error.code).toBe(code)
+    return error
   }
   throw new Error(`Expected PublicError(${code}) to be thrown`)
 }
@@ -138,9 +140,11 @@ async function expectAsyncPublicError(
   try {
     await fn()
   } catch (error) {
-    expect(error).toBeInstanceOf(PublicError)
-    expect((error as PublicError).code).toBe(code)
-    return error as PublicError
+    if (!(error instanceof PublicError)) {
+      throw error
+    }
+    expect(error.code).toBe(code)
+    return error
   }
   throw new Error(`Expected PublicError(${code}) to be thrown`)
 }
@@ -700,7 +704,7 @@ describe('RunStoreReader integrity verification and AttemptLock cross-process ow
           token: 'child-token-1',
           processInstanceId: 'other-process-instance',
           hostname: hostname(),
-          acquiredAt: new Date().toISOString(),
+          acquiredAt: '2026-11-29T12:00:00Z',
           processStartTimeMs: null
         })
       )

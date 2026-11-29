@@ -141,7 +141,7 @@ export function AiInfraStructuredGateFields({
                 variant="code"
                 required
                 maxLength={160}
-                placeholder="p99_latency_ms"
+                placeholder={t('aiInfra.structuredGate.metricKeyPlaceholder', 'p99_latency_ms')}
                 value={draft.metricKey}
                 onChange={(e) => patch({ metricKey: e.target.value })}
               />
@@ -153,7 +153,7 @@ export function AiInfraStructuredGateFields({
                 variant="code"
                 required
                 maxLength={64}
-                placeholder="ms"
+                placeholder={t('aiInfra.structuredGate.unitPlaceholder', 'ms')}
                 value={draft.unit}
                 onChange={(e) => patch({ unit: e.target.value })}
               />
@@ -275,7 +275,7 @@ export function AiInfraStructuredGateFields({
                   id="infra-gate-quality-metric"
                   variant="code"
                   maxLength={160}
-                  placeholder="exact_match"
+                  placeholder={t('aiInfra.structuredGate.qualityMetricPlaceholder', 'exact_match')}
                   aria-invalid={qualityMetricInvalid || undefined}
                   value={draft.qualityMetricKey}
                   onChange={(e) => patch({ qualityMetricKey: e.target.value })}
@@ -304,7 +304,7 @@ export function AiInfraStructuredGateFields({
                   id="infra-gate-quality-unit"
                   variant="code"
                   maxLength={64}
-                  placeholder="ratio"
+                  placeholder={t('aiInfra.structuredGate.qualityUnitPlaceholder', 'ratio')}
                   value={draft.qualityUnit}
                   onChange={(e) => patch({ qualityUnit: e.target.value })}
                 />

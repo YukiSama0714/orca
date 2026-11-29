@@ -6,6 +6,7 @@ import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
 import { FileTooLargeError } from '../filesystem/local-file-io/local-regular-file-read'
 import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer'
 import { requireUnchanged, verifyContainedDirectory } from './contained-profile-directory'
+import { attachPersistedOfflineAssessment } from './workflow-evaluation-sync'
 import { readContainedPrivateFile, WORKFLOW_VIEW_MAX_BYTES } from './profile-file-store'
 import type { ForkCreationRecord, WorkflowAdmission } from './workflow-admission-record'
 import { engine, runSegments } from './workflow-engine'
@@ -178,10 +179,11 @@ export async function recoverView(
     run = reply
   }
   assertRunIdentity(id, admission, run)
+  const hydrated = await attachPersistedOfflineAssessment(id, run)
   if (options.save !== false) {
-    await trySaveView(id, run)
+    await trySaveView(id, hydrated)
   }
-  return run
+  return hydrated
 }
 
 // Startup recovery never schedules background execution; active runs halt in recovery_required.

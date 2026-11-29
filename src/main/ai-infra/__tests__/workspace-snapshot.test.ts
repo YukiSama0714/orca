@@ -41,8 +41,10 @@ async function expectUnsafeArtifactPath(fn: () => Promise<unknown>): Promise<voi
   try {
     await fn()
   } catch (error) {
-    expect(error).toBeInstanceOf(PublicError)
-    expect((error as PublicError).code).toBe('UnsafeArtifactPath')
+    if (!(error instanceof PublicError)) {
+      throw error
+    }
+    expect(error.code).toBe('UnsafeArtifactPath')
     return
   }
   throw new Error('Expected PublicError(UnsafeArtifactPath) to be thrown')

@@ -283,7 +283,16 @@
       "qualityMinValue": "最低值",
       "qualityUnit": "單位（選填）",
       "qualityFloorError": "請同時填寫品質指標鍵和有限最低值。",
-      "summaryLabel": "結構化門檻"
+      "summaryLabel": "結構化門檻",
+      "metricKeyPlaceholder": "p99_latency_ms",
+      "unitPlaceholder": "ms",
+      "qualityMetricPlaceholder": "exact_match",
+      "qualityUnitPlaceholder": "ratio",
+      "summaryLine": "{{direction}} {{metricKey}} ({{unit}}) · ≥{{minImprovementPct}}% · {{rule}}{{qualityFloor}}",
+      "pairedRuleSummary": "paired_ci (n≥{{minPairs}})",
+      "pointRuleWithPairsSummary": "point (n≥{{minPairs}})",
+      "pointRuleSummary": "point",
+      "qualityFloorSummary": " · {{metricKey}}≥{{minValue}}{{unit}}"
     },
     "recovery": {
       "title": "需要復原",

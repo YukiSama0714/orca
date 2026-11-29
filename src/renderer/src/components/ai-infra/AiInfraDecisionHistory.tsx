@@ -41,15 +41,43 @@ export function AiInfraDecisionHistory({ decisions }: Pick<AiInfraRun, 'decision
                   {t('aiInfra.structuredGate.summaryLabel', 'Structured gate')}
                 </p>
                 <p className="break-words font-mono text-xs">
-                  {item.structuredGate.direction} {item.structuredGate.metricKey} (
-                  {item.structuredGate.unit}) · &ge;{item.structuredGate.minImprovementPct}% ·{' '}
-                  {item.structuredGate.decisionRule === 'paired_ci'
-                    ? `paired_ci (n≥${item.structuredGate.minPairs})`
-                    : item.structuredGate.minPairs
-                      ? `point (n≥${item.structuredGate.minPairs})`
-                      : 'point'}
-                  {item.structuredGate.qualityFloor &&
-                    ` · ${item.structuredGate.qualityFloor.metricKey}≥${item.structuredGate.qualityFloor.minValue}${item.structuredGate.qualityFloor.unit ? ` ${item.structuredGate.qualityFloor.unit}` : ''}`}
+                  {t(
+                    'aiInfra.structuredGate.summaryLine',
+                    '{{direction}} {{metricKey}} ({{unit}}) · ≥{{minImprovementPct}}% · {{rule}}{{qualityFloor}}',
+                    {
+                      direction: item.structuredGate.direction,
+                      metricKey: item.structuredGate.metricKey,
+                      unit: item.structuredGate.unit,
+                      minImprovementPct: item.structuredGate.minImprovementPct,
+                      rule:
+                        item.structuredGate.decisionRule === 'paired_ci'
+                          ? t(
+                              'aiInfra.structuredGate.pairedRuleSummary',
+                              'paired_ci (n≥{{minPairs}})',
+                              { minPairs: item.structuredGate.minPairs }
+                            )
+                          : item.structuredGate.minPairs
+                            ? t(
+                                'aiInfra.structuredGate.pointRuleWithPairsSummary',
+                                'point (n≥{{minPairs}})',
+                                { minPairs: item.structuredGate.minPairs }
+                              )
+                            : t('aiInfra.structuredGate.pointRuleSummary', 'point'),
+                      qualityFloor: item.structuredGate.qualityFloor
+                        ? t(
+                            'aiInfra.structuredGate.qualityFloorSummary',
+                            ' · {{metricKey}}≥{{minValue}}{{unit}}',
+                            {
+                              metricKey: item.structuredGate.qualityFloor.metricKey,
+                              minValue: item.structuredGate.qualityFloor.minValue,
+                              unit: item.structuredGate.qualityFloor.unit
+                                ? ` ${item.structuredGate.qualityFloor.unit}`
+                                : ''
+                            }
+                          )
+                        : ''
+                    }
+                  )}
                 </p>
               </div>
             )}

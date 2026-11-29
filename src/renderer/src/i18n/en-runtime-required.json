@@ -67,6 +67,7 @@
       "paused": "Paused",
       "plan": "Baseline experiment design",
       "ready": "Queued",
+      "recovery_required": "Recovery required",
       "rejected": "Returned",
       "replication": "Independent replication",
       "research": "Topic research",

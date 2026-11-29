@@ -8,6 +8,10 @@ import {
 } from '../../shared/ai-infra/workflow'
 import { errorMessage } from '../../shared/errors/error-message'
 import { resolveContainedProfileDirectory } from './profile-file-store'
+import {
+  freezeWorkflowDecisionProtocol,
+  syncWorkflowOfflineAssessment
+} from './workflow-evaluation-sync'
 import { freezeStrictPair, isStrictPairPlatformSupported } from './strict-pair-config'
 import {
   readWorkflowAdmissionRecord,
@@ -274,7 +278,9 @@ async function applyDecision(id: string, input: AiInfraDecision) {
       }
     }
   }
-  return updateWorkflowView(id, admission, 'decide', input)
+  const run = await updateWorkflowView(id, admission, 'decide', input)
+  await freezeWorkflowDecisionProtocol(id, admission, input, run)
+  return run
 }
 
 async function updateWorkflowView(
@@ -293,7 +299,8 @@ async function publishRun(
   raw: unknown,
   delayMs?: number
 ) {
-  const run = assertRunIdentity(id, admission, aiInfraRun.parse(raw))
+  const verified = assertRunIdentity(id, admission, aiInfraRun.parse(raw))
+  const run = await syncWorkflowOfflineAssessment(id, verified)
   await trySaveView(id, run)
   schedule(run, delayMs)
   return run

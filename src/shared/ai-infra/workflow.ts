@@ -2,16 +2,24 @@ import { z } from 'zod'
 import { lazyZodSchema } from '../schema/lazy-zod-schema'
 import {
   PAIRED_CI_MIN_PAIRS,
+  aiInfraNarrativeContradiction,
+  aiInfraOfflineAssessmentSummary,
   aiInfraQualityFloor,
   aiInfraStructuredGate,
+  type AiInfraNarrativeContradiction,
+  type AiInfraOfflineAssessmentSummary,
   type AiInfraQualityFloor,
   type AiInfraStructuredGate
 } from './workflow-structured-gate'
 
 export {
   PAIRED_CI_MIN_PAIRS,
+  aiInfraNarrativeContradiction,
+  aiInfraOfflineAssessmentSummary,
   aiInfraQualityFloor,
   aiInfraStructuredGate,
+  type AiInfraNarrativeContradiction,
+  type AiInfraOfflineAssessmentSummary,
   type AiInfraQualityFloor,
   type AiInfraStructuredGate
 }
@@ -194,6 +202,7 @@ export const aiInfraRun = lazyZodSchema(() =>
       .optional(),
     canDistillLessons: z.boolean().optional(),
     hasExperimentLedger: z.boolean().optional(),
+    offlineAssessment: aiInfraOfflineAssessmentSummary.optional(),
     gate: z
       .object({
         id: z.string(),
