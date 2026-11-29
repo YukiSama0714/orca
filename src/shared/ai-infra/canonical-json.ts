@@ -45,6 +45,10 @@ export function isDecimalString(value: unknown): value is DecimalString {
   return typeof value === 'string' && DECIMAL_PATTERN.test(value)
 }
 
+export function isNonNegativeDecimalString(value: unknown): value is DecimalString {
+  return isDecimalString(value) && !value.startsWith('-')
+}
+
 export function isPositiveDecimalString(value: unknown): value is DecimalString {
   return isDecimalString(value) && value !== '0' && !value.startsWith('-')
 }

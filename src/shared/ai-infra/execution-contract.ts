@@ -27,6 +27,7 @@ export {
   isSha256Hex,
   isUtcTimestamp,
   isValidArtifactLocation,
+  nonNegativeDecimalStringSchema,
   readVerifiedArtifact,
   sha256DigestSchema,
   sha256HexSchema,
@@ -158,7 +159,7 @@ export type StepRecord = z.infer<typeof stepRecordSchema>
 
 export const cleanupFactsSchema = lazyZodSchema(() =>
   z.strictObject({
-    status: z.enum(['confirmed', 'failed', 'unknown', 'not_required']),
+    status: z.enum(['not_needed', 'confirmed', 'failed', 'unknown']),
     processExitConfirmed: z.boolean(),
     confirmedAt: utcTimestampSchema.nullable(),
     details: z.string().optional()
@@ -228,18 +229,17 @@ export const executionRecordPayloadSchema = lazyZodSchema(() =>
     recordedAt: utcTimestampSchema,
     boundInputs: z.array(boundInputSchema),
     phase: z.enum([
-      'pending',
+      'registered',
       'preparing',
       'running',
+      'stopping',
       'finalizing',
       'finished',
-      'failed',
-      'cancelled',
       'recovery_required'
     ]),
     started: z.boolean(),
     sideEffectUnknown: z.boolean(),
-    processOutcome: z.enum(['not_started', 'running', 'exited', 'timed_out', 'cancelled', 'error']),
+    processOutcome: z.enum(['not_started', 'exited', 'timed_out', 'cancelled', 'execution_error']),
     exitCode: safeInt().nullable(),
     elapsedSeconds: decimalStringSchema.nullable(),
     steps: z.array(stepRecordSchema),

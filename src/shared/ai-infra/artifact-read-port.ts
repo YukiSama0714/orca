@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { sha256 } from '../hashing/sha256'
 import { lazyZodSchema } from '../schema/lazy-zod-schema'
-import { isDecimalString, MAX_SAFE_INTEGER } from './canonical-json'
+import { isDecimalString, isNonNegativeDecimalString, MAX_SAFE_INTEGER } from './canonical-json'
 import { isArtifactReadErrorCode, type ArtifactReadErrorCode } from './public-error'
 
 export const CONTRACT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$/
@@ -72,6 +72,14 @@ export const utcTimestampSchema = lazyZodSchema(() =>
 )
 export const decimalStringSchema = lazyZodSchema(() =>
   z.string().refine(isDecimalString, 'Invalid canonical DecimalString')
+)
+export const nonNegativeDecimalStringSchema = lazyZodSchema(() =>
+  z
+    .string()
+    .refine(
+      (value) => isNonNegativeDecimalString(value) && Number.isFinite(Number(value)),
+      'Invalid finite nonnegative DecimalString'
+    )
 )
 
 export const artifactRefSchema = lazyZodSchema(() =>

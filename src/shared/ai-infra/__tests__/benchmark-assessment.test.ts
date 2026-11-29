@@ -10,6 +10,7 @@ import { prepareEvaluation, validatePrepared } from '../benchmark-preparation'
 import { canonicalEncode } from '../canonical-json'
 import {
   defaultSha256Hex,
+  executionRecordPayloadSchema,
   type ArtifactReadPort,
   type ArtifactRef,
   type CheckObservation,
@@ -722,5 +723,50 @@ describe('benchmark-preparation and benchmark-assessment', () => {
       }))
     }))
     expect(assessmentId(relocated)).toBe(outcome1.result.assessmentId)
+  })
+
+  it('rejects negative minImprovementPct and enforces canonical RunStore phase, cleanup, and processOutcome enums', async () => {
+    const fixture = await buildPassingFixture()
+    const negGateProtocol = structuredClone(fixture.protocol)
+    negGateProtocol.sampling = {
+      mode: 'abba_paired',
+      order: ['AB', 'BA'],
+      repetitions: 6,
+      decisionMode: 'paired_ci',
+      minImprovementPct: '-5',
+      direction: 'minimize'
+    }
+    const negPrep = await prepareEvaluation({
+      protocol: negGateProtocol,
+      workerRole: 'worker-code',
+      artifactPort: fixture.store
+    })
+    expect(negPrep.ok).toBe(false)
+    if (!negPrep.ok) {
+      expect(negPrep.error.code).toBe('InvalidRequest')
+    }
+
+    const baseRecord = fixture.evidence.record
+    expect(
+      executionRecordPayloadSchema.safeParse({
+        ...baseRecord,
+        phase: 'registered',
+        processOutcome: 'execution_error',
+        cleanup: { ...baseRecord.cleanup, status: 'not_needed' }
+      }).success
+    ).toBe(true)
+    expect(
+      executionRecordPayloadSchema.safeParse({ ...baseRecord, phase: 'stopping' }).success
+    ).toBe(true)
+    for (const bad of [
+      { ...baseRecord, phase: 'pending' },
+      { ...baseRecord, phase: 'failed' },
+      { ...baseRecord, phase: 'cancelled' },
+      { ...baseRecord, processOutcome: 'running' },
+      { ...baseRecord, processOutcome: 'error' },
+      { ...baseRecord, cleanup: { ...baseRecord.cleanup, status: 'not_required' } }
+    ]) {
+      expect(executionRecordPayloadSchema.safeParse(bad).success).toBe(false)
+    }
   })
 })

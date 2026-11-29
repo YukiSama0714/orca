@@ -12,6 +12,7 @@ import {
   contractIdSchema,
   decimalStringSchema,
   definitionRefSchema,
+  nonNegativeDecimalStringSchema,
   preparedRefSchema,
   recordRefSchema,
   sha256DigestSchema,
@@ -145,13 +146,13 @@ export const metricDefinitionSchema = lazyZodSchema(() =>
     scope: contractIdSchema,
     statistic: z.enum(['median', 'mean', 'p50', 'p95', 'p99', 'value']),
     direction: z.enum(METRIC_DIRECTIONS),
-    minImprovementPct: decimalStringSchema.optional(),
-    parentRegressionLimit: decimalStringSchema.optional(),
-    cumulativeRegressionLimit: decimalStringSchema.optional(),
+    minImprovementPct: nonNegativeDecimalStringSchema.optional(),
+    parentRegressionLimit: nonNegativeDecimalStringSchema.optional(),
+    cumulativeRegressionLimit: nonNegativeDecimalStringSchema.optional(),
     gain: z.boolean().optional(),
-    gainThreshold: decimalStringSchema.optional(),
+    gainThreshold: nonNegativeDecimalStringSchema.optional(),
     thresholdType: z.enum(['relative_percent', 'absolute']).optional(),
-    neutralBandTolerance: decimalStringSchema.optional()
+    neutralBandTolerance: nonNegativeDecimalStringSchema.optional()
   })
 )
 export type MetricDefinition = z.infer<typeof metricDefinitionSchema>
@@ -163,7 +164,7 @@ export const samplingProtocolSchema = lazyZodSchema(() =>
       order: z.array(z.enum(['AB', 'BA'])).min(1),
       repetitions: posInt(),
       decisionMode: z.enum(['paired_ci', 'report_only']).optional(),
-      minImprovementPct: decimalStringSchema.optional(),
+      minImprovementPct: nonNegativeDecimalStringSchema.optional(),
       direction: z.enum(METRIC_DIRECTIONS).optional()
     }),
     z.strictObject({
