@@ -24,7 +24,11 @@ import {
   setWindowsSecurityForTests
 } from '../../../shared/secure-storage/windows-security-addon'
 import { hardenedDaclSddl } from '../../../shared/secure-storage/windows-secure-dacl'
-import { readContainedPrivateFile, writeContainedPrivateFile } from '../profile-file-store'
+import {
+  publishContainedDirectoryWithFile,
+  readContainedPrivateFile,
+  writeContainedPrivateFile
+} from '../profile-file-store'
 
 vi.mock('../../startup/main-process-state', () => ({ mainProcessState: {} }))
 
@@ -123,6 +127,28 @@ describe('Windows private profile DACL policy', () => {
       bytes: payload
     })
     expect(native.callsFor('set')).toEqual([])
+  })
+
+  it('publishes a directory with a native DACL-protected staged file', async () => {
+    const id = '7000fc54-f9c6-4e00-958f-c76b27ab6d04'
+    const published = await publishContainedDirectoryWithFile(
+      ['ai-infra', id],
+      'fork-creation.json',
+      payload,
+      maxBytes,
+      { platform, paths }
+    )
+    expect(await readFile(join(published.path, 'fork-creation.json'))).toEqual(payload)
+    expect(native.callsFor('create')).toContainEqual(
+      expect.objectContaining({
+        path: expect.stringMatching(/\.fork-stage-.+fork-creation\.json\..+\.tmp$/),
+        sddl: hardenedDaclSddl(FAKE_USER_SID, false)
+      })
+    )
+    expect((await readdir(join(paths.profileDirectory, 'ai-infra'))).sort()).toEqual([
+      id,
+      'workspace-defaults'
+    ])
   })
 
   it.each(['no protected parent', 'foreign access'])(

@@ -22,10 +22,28 @@ const validatorResult = lazyZodSchema(() =>
   ])
 )
 
+export function isStrictPairPlatformSupported(
+  platform = process.platform,
+  getuid = process.getuid
+): boolean {
+  return platform !== 'win32' && typeof getuid === 'function'
+}
+
+async function validateStrictPair(bytes: Buffer, timeoutMs = 3500) {
+  return validatorResult.parse(
+    await runWorkflowProgram(
+      'strict_input.py',
+      ['validate'],
+      { rawBase64: bytes.toString('base64') },
+      { timeoutMs }
+    )
+  )
+}
+
 export async function inspectStrictPairConfig(
   timeoutMs: number
 ): Promise<AiInfraPreflightStrictPair> {
-  if (process.platform === 'win32' || !process.getuid) {
+  if (!isStrictPairPlatformSupported()) {
     return { status: 'unsupported', reasonCode: 'unsupported_platform' }
   }
   try {
@@ -40,21 +58,47 @@ export async function inspectStrictPairConfig(
     if (result.kind === 'invalid') {
       return { status: 'invalid', reasonCode: result.reasonCode }
     }
-    return validatorResult.parse(
-      await runWorkflowProgram(
-        'strict_input.py',
-        ['validate'],
-        { rawBase64: result.bytes.toString('base64') },
-        { timeoutMs }
-      )
-    )
+    return await validateStrictPair(result.bytes, timeoutMs)
   } catch {
     return { status: 'invalid', reasonCode: 'validation_failed' }
   }
 }
 
-export async function freezeStrictPair(runDirectory: string, retryProbe: boolean) {
-  if (process.platform === 'win32' || !process.getuid) {
+export async function freezeStrictPair(
+  runDirectory: string,
+  retryProbe: boolean,
+  platformSupported = isStrictPairPlatformSupported
+) {
+  if (!platformSupported()) {
+    return
+  }
+  const segments = ['ai-infra', basename(runDirectory)]
+  const options = { expectedProfile: await realpath(dirname(dirname(runDirectory))) }
+  const privateFileError =
+    'strict-pair.json must be a private file owned by the current account (mode 0600).'
+  async function readFrozenFile() {
+    const existing = await readContainedPrivateFile(
+      segments,
+      strictPairFile,
+      STRICT_PAIR_MAX_BYTES,
+      options
+    )
+    if (existing.kind === 'invalid') {
+      throw new Error(privateFileError)
+    }
+    return existing
+  }
+  async function readFrozen() {
+    const existing = await readFrozenFile()
+    if (
+      existing.kind === 'ready' &&
+      (await validateStrictPair(existing.bytes)).status !== 'ready'
+    ) {
+      throw new Error('The frozen strict-pair.json is invalid.')
+    }
+    return existing.kind === 'ready'
+  }
+  if (!retryProbe && (await readFrozen())) {
     return
   }
   const source = await readContainedPrivateFile(['ai-infra'], strictPairFile, STRICT_PAIR_MAX_BYTES)
@@ -64,34 +108,14 @@ export async function freezeStrictPair(runDirectory: string, retryProbe: boolean
     }
     return
   }
-  const privateFileError =
-    'strict-pair.json must be a private file owned by the current account (mode 0600).'
   if (source.kind === 'invalid') {
     throw new Error(privateFileError)
   }
-  const segments = ['ai-infra', basename(runDirectory)]
-  const options = { expectedProfile: await realpath(dirname(dirname(runDirectory))) }
-  try {
-    await createContainedPrivatePosixFile(segments, strictPairFile, source.bytes, options)
-  } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
-      throw error
-    }
-    const existing = await readContainedPrivateFile(
-      segments,
-      strictPairFile,
-      STRICT_PAIR_MAX_BYTES,
-      options
-    )
-    if (existing.kind !== 'ready') {
-      throw new Error(privateFileError)
-    }
-    if (existing.bytes.equals(source.bytes)) {
-      return
-    }
-    if (!retryProbe) {
-      throw new Error('The isolated author configuration changed after it was selected.')
-    }
+  if ((await validateStrictPair(source.bytes)).status !== 'ready') {
+    throw new Error('The profile strict-pair.json is invalid.')
+  }
+  if (retryProbe) {
+    await readFrozenFile()
     await writeContainedPrivateFile(
       segments,
       strictPairFile,
@@ -99,5 +123,16 @@ export async function freezeStrictPair(runDirectory: string, retryProbe: boolean
       STRICT_PAIR_MAX_BYTES,
       options
     )
+    return
+  }
+  try {
+    await createContainedPrivatePosixFile(segments, strictPairFile, source.bytes, options)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
+      throw error
+    }
+    if (!(await readFrozen())) {
+      throw new Error(privateFileError)
+    }
   }
 }

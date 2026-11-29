@@ -1,12 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { link, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
   createWindowsCredentialStage,
-  hardenWindowsCredentialPath,
-  readPrivateWindowsCredentialFile,
-  verifyWindowsDirectoryDacl
+  readPrivateWindowsCredentialFile
 } from '../../shared/secure-storage/windows-credential-file-io'
 import { isDescendantOrEqualExact } from '../filesystem/local-file-io/filesystem-path-containment'
 import {
@@ -14,154 +12,42 @@ import {
   LOCAL_READ_OPEN_FLAGS,
   readLocalFileBounded
 } from '../filesystem/local-file-io/local-regular-file-read'
-import { getProfileUserDataPath } from '../orca-profiles/profile-storage-paths'
-import { mainProcessState } from '../startup/main-process-state'
+import {
+  directoryStamp,
+  errorCode,
+  plainName,
+  requireUnchanged,
+  sameIdentity,
+  unsafePath,
+  verifyContainedDirectory,
+  type ContainedDirectory,
+  type StoreOptions
+} from './contained-profile-directory'
+
+export { resolveContainedProfileDirectory } from './contained-profile-directory'
 
 export const STRICT_PAIR_MAX_BYTES = 32 * 1024
 export const WORKFLOW_DEFAULTS_MAX_BYTES = 128 * 1024
 export const CREATION_REQUEST_MAX_BYTES = 1024 * 1024
+export const WORKFLOW_VIEW_MAX_BYTES = 4 * 1024 * 1024
 
-type StoreOptions = {
-  platform?: NodeJS.Platform
-  paths?: { userData: string; profileDirectory: string }
-  expectedProfile?: string
-  verifyDacl?: typeof verifyWindowsDirectoryDacl
-  hardenDirectory?: typeof hardenWindowsCredentialPath
-  createStage?: typeof createWindowsCredentialStage
-  readWindowsFile?: typeof readPrivateWindowsCredentialFile
-}
-type DirectoryStamp = { path: string; stats: BigIntStats }
-type ContainedDirectory = { canonical: string; path: string; stamps: DirectoryStamp[] }
+const profilePublishTails = new Map<string, Promise<unknown>>()
 type PrivateRead =
   | { kind: 'ready'; bytes: Buffer }
   | { kind: 'missing' }
   | { kind: 'invalid'; reasonCode: 'not_private_file' | 'too_large' }
 
-function unsafePath(): never {
-  throw new Error('The AI Infra file path is outside a trusted private directory.')
-}
-
-function errorCode(error: unknown) {
-  return error instanceof Error && 'code' in error ? error.code : undefined
-}
-
-function plainName(name: string): boolean {
-  return Boolean(
-    name && basename(name) === name && name !== '.' && name !== '..' && !name.includes(':')
-  )
-}
-
-function sameIdentity(actual: BigIntStats, expected: BigIntStats): boolean {
-  return actual.ino !== 0n && actual.dev === expected.dev && actual.ino === expected.ino
-}
-
-async function requireUnchanged(stamps: DirectoryStamp[]) {
-  for (const { path, stats } of stamps) {
-    const current = await lstat(path, { bigint: true }).catch(() => unsafePath())
-    if (!current.isDirectory() || current.isSymbolicLink() || !sameIdentity(current, stats)) {
-      unsafePath()
+async function withProfilePublishLock<T>(key: string, publish: () => Promise<T>): Promise<T> {
+  const tail = profilePublishTails.get(key) ?? Promise.resolve()
+  const operation = tail.then(publish, publish)
+  profilePublishTails.set(key, operation)
+  try {
+    return await operation
+  } finally {
+    if (profilePublishTails.get(key) === operation) {
+      profilePublishTails.delete(key)
     }
   }
-}
-
-async function directoryStamp(path: string): Promise<DirectoryStamp> {
-  const stats = await lstat(path, { bigint: true })
-  if (!stats.isDirectory() || stats.isSymbolicLink()) {
-    unsafePath()
-  }
-  return { path, stats }
-}
-
-async function windowsTrustAnchor(
-  userData: string,
-  verifyDacl: typeof verifyWindowsDirectoryDacl
-): Promise<DirectoryStamp[]> {
-  const stamps: DirectoryStamp[] = []
-  for (let path = userData; ; path = dirname(path)) {
-    stamps.push(await directoryStamp(path))
-    if (await verifyDacl(path, true)) {
-      return stamps.toReversed()
-    }
-    if (path === dirname(path) || !(await verifyDacl(path, false))) {
-      unsafePath()
-    }
-  }
-}
-
-async function verifyContainedDirectory(
-  segments: readonly string[],
-  write: boolean,
-  options: StoreOptions
-): Promise<ContainedDirectory> {
-  const profile =
-    options.paths?.profileDirectory ?? mainProcessState.activeOrcaProfile?.profileDirectory
-  if (!profile || segments.some((segment) => !plainName(segment))) {
-    unsafePath()
-  }
-  const userData = resolve(options.paths?.userData ?? getProfileUserDataPath())
-  const profileDirectory = resolve(profile)
-  if (profileDirectory === userData || !isDescendantOrEqualExact(profileDirectory, userData)) {
-    unsafePath()
-  }
-  const ancestors = relative(userData, profileDirectory).split(sep)
-  if (ancestors.length !== 2 || ancestors[0] !== 'profiles') {
-    unsafePath()
-  }
-  const windows = (options.platform ?? process.platform) === 'win32'
-  const uid = process.getuid?.()
-  const verifyDacl = options.verifyDacl ?? verifyWindowsDirectoryDacl
-  const stamps = windows ? await windowsTrustAnchor(userData, verifyDacl) : []
-  let path = userData
-  if (!windows) {
-    const stamp = await directoryStamp(path)
-    if (Number(stamp.stats.uid) !== uid || (stamp.stats.mode & 0o022n) !== 0n) {
-      unsafePath()
-    }
-    stamps.push(stamp)
-  }
-  const canonicalUserData = await realpath(userData)
-  let canonical = canonicalUserData
-  for (const [index, segment] of [...ancestors, ...segments].entries()) {
-    const owned = index >= ancestors.length
-    path = join(path, segment)
-    if (owned && write) {
-      await requireUnchanged(stamps)
-      await mkdir(path, { mode: 0o700 }).catch((error: unknown) => {
-        if (errorCode(error) !== 'EEXIST') {
-          throw error
-        }
-      })
-    }
-    const stamp = await directoryStamp(path)
-    canonical = await realpath(path)
-    if (!isDescendantOrEqualExact(canonical, canonicalUserData)) {
-      unsafePath()
-    }
-    if (
-      index === ancestors.length - 1 &&
-      options.expectedProfile &&
-      canonical !== options.expectedProfile
-    ) {
-      unsafePath()
-    }
-    stamps.push(stamp)
-    if (windows) {
-      if (owned && write) {
-        await requireUnchanged(stamps)
-        await (options.hardenDirectory ?? hardenWindowsCredentialPath)(path, true)
-      }
-      if (!(await verifyDacl(path, owned && write))) {
-        unsafePath()
-      }
-    } else if (
-      Number(stamp.stats.uid) !== uid ||
-      (stamp.stats.mode & (owned ? 0o077n : 0o022n)) !== 0n
-    ) {
-      unsafePath()
-    }
-  }
-  await requireUnchanged(stamps)
-  return { canonical, path, stamps }
 }
 
 function filePath(dir: ContainedDirectory, file: string): string {
@@ -255,17 +141,21 @@ export async function writeContainedPrivateFile(
   const dir = await verifyContainedDirectory(segments, true, options)
   const target = filePath(dir, file)
   const tmp = `${target}.${randomUUID()}.tmp`
+  const windows = (options.platform ?? process.platform) === 'win32'
   try {
-    if ((options.platform ?? process.platform) === 'win32') {
+    if (windows) {
       const verified = await (options.createStage ?? createWindowsCredentialStage)(tmp, bytes, true)
       if (!verified) {
         unsafePath()
       }
     } else {
-      await writeFile(tmp, bytes, { mode: 0o600, flag: 'wx' })
+      await stagePosixFile(tmp, bytes)
     }
     await requireUnchanged(dir.stamps)
     await rename(tmp, target)
+    if (!windows) {
+      await fsyncDirectory(dir.path)
+    }
   } finally {
     await rm(tmp, { force: true }).catch(() => {})
   }
@@ -278,5 +168,87 @@ export async function createContainedPrivatePosixFile(
   options: StoreOptions
 ): Promise<void> {
   const dir = await verifyContainedDirectory(segments, false, options)
-  await writeFile(filePath(dir, file), bytes, { mode: 0o600, flag: 'wx' })
+  const target = filePath(dir, file)
+  const tmp = `${target}.${randomUUID()}.tmp`
+  try {
+    await stagePosixFile(tmp, bytes)
+    await requireUnchanged(dir.stamps)
+    await link(tmp, target)
+    await fsyncDirectory(dir.path)
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {})
+  }
+}
+
+async function stagePosixFile(path: string, bytes: Buffer) {
+  const handle = await open(path, 'wx', 0o600)
+  try {
+    await handle.writeFile(bytes)
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+async function fsyncDirectory(path: string) {
+  const handle = await open(path, 'r').catch(() => undefined)
+  if (handle) {
+    await handle.sync().catch(() => {})
+    await handle.close().catch(() => {})
+  }
+}
+
+export async function publishContainedDirectoryWithFile(
+  segments: readonly string[],
+  file: string,
+  bytes: Buffer,
+  maxBytes: number,
+  options: StoreOptions = {}
+) {
+  const name = segments.at(-1)
+  if (!name || !plainName(name) || !plainName(file)) {
+    unsafePath()
+  }
+  const parentSegments = segments.slice(0, -1)
+  const parent = await verifyContainedDirectory(parentSegments, true, options)
+  const writeOptions = { ...options, expectedProfile: parent.profileCanonical }
+  return withProfilePublishLock(parent.canonical, async () => {
+    await requireUnchanged(parent.stamps)
+    const target = join(parent.path, name)
+    const stageName = `.fork-stage-${randomUUID()}`
+    const stagePath = join(parent.path, stageName)
+    const stageSegments = [...parentSegments, stageName]
+    await mkdir(stagePath, { mode: 0o700 })
+    const stage = await directoryStamp(stagePath)
+    let published = false
+    try {
+      await writeContainedPrivateFile(stageSegments, file, bytes, maxBytes, writeOptions)
+      try {
+        await lstat(target)
+        throw Object.assign(new Error('The AI Infra Run already exists.'), { code: 'EEXIST' })
+      } catch (error) {
+        if (errorCode(error) !== 'ENOENT') {
+          throw error
+        }
+      }
+      await requireUnchanged([...parent.stamps, stage])
+      await rename(stagePath, target)
+      published = true
+      if ((options.platform ?? process.platform) !== 'win32') {
+        await fsyncDirectory(parent.path)
+      }
+      return {
+        canonical: join(parent.canonical, name),
+        path: target,
+        profileCanonical: parent.profileCanonical,
+        stats: stage.stats
+      }
+    } finally {
+      if (!published) {
+        await requireUnchanged([...parent.stamps, stage])
+          .then(() => rm(stagePath, { recursive: true, force: true }))
+          .catch(() => {})
+      }
+    }
+  })
 }

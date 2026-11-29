@@ -1,110 +1,57 @@
-import { freezeStrictPair } from './strict-pair-config'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { z } from 'zod'
 import {
   activeWorkflowStages,
   aiInfraRun,
-  aiInfraTaskContext,
-  aiInfraIsolatedChatPage,
   type AiInfraCreate,
   type AiInfraDecision,
+  type AiInfraFork,
   type AiInfraRun
 } from '../../shared/ai-infra/workflow'
 import { errorMessage } from '../../shared/errors/error-message'
-import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
-import { CREATION_REQUEST_MAX_BYTES } from './profile-file-store'
-import { bindWorkflowRun, prepareLocalCoordinator } from './workflow-coordinator'
+import { resolveContainedProfileDirectory } from './profile-file-store'
+import { freezeStrictPair, isStrictPairPlatformSupported } from './strict-pair-config'
 import {
-  publishWorkflowDraft,
-  publishWorkspaceDefaults,
-  reserveWorkspaceDefaultsOrder
-} from './workflow-entry-store'
-import { freezeExperimentTarget, projectNormalizedSsh } from './workflow-ssh'
-import { runWorkflowProgram, workflowProfileDirectory } from './workflow-process'
+  readWorkflowAdmissionRecord,
+  type BoundFork,
+  type WorkflowAdmission
+} from './workflow-admission-record'
+import { admitWorkflow } from './workflow-entry-store'
+import { engine, runIds, runSegments } from './workflow-engine'
+import { bindFork, executeFork, prepareFork, StaleForkError } from './workflow-fork-admission'
+import {
+  assertRunIdentity,
+  currentView,
+  initializingView,
+  recoverView,
+  reportedView,
+  reportFailures,
+  terminalAdmissionView,
+  trySaveView
+} from './workflow-run-view'
 
-const pending = new Map<string, Promise<AiInfraRun>>()
+export { compareFamilyWorkflow } from './workflow-engine'
+
+const inFlightTail = new Map<string, Promise<unknown>>()
+const inFlightAdvance = new Map<string, Promise<AiInfraRun>>()
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
-const reportFailures = new Map<string, string>()
-const workflowText = lazyZodSchema(() => z.object({ text: z.string() }))
+
+const warnedPending = new Set<string>()
 let quitting = false
 
-function runDirectory(id: string) {
-  return join(workflowProfileDirectory(), z.uuid().parse(id))
-}
-
-async function engine(id: string, action: string, input: unknown = {}) {
-  return runWorkflowProgram('engine.py', ['--root', runDirectory(id), action], input)
-}
-
-function isMissing(error: unknown) {
-  return error instanceof Error && 'code' in error && error.code === 'ENOENT'
-}
-
-async function runIds() {
-  try {
-    const files = await readdir(workflowProfileDirectory(), { withFileTypes: true })
-    return files
-      .filter((file) => file.isDirectory() && z.uuid().safeParse(file.name).success)
-      .map((file) => file.name)
-  } catch (error) {
-    if (isMissing(error)) {
-      return []
+function queueOperation<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  const tail = inFlightTail.get(id) ?? Promise.resolve()
+  const queued = tail.then(operation, operation).finally(() => {
+    if (inFlightTail.get(id) === queued) {
+      inFlightTail.delete(id)
     }
-    throw error
-  }
+  })
+  inFlightTail.set(id, queued)
+  return queued
 }
 
-async function saveView(run: AiInfraRun) {
-  const view = join(runDirectory(run.id), 'view.json')
-  const tmp = `${view}.${randomUUID()}`
-  try {
-    await writeFile(tmp, JSON.stringify(run), { mode: 0o600, flag: 'wx' })
-    await rename(tmp, view)
-  } finally {
-    await rm(tmp, { force: true }).catch(() => {})
-  }
-}
-
-async function cachedView(id: string) {
-  try {
-    return aiInfraRun.parse(JSON.parse(await readFile(join(runDirectory(id), 'view.json'), 'utf8')))
-  } catch {
-    return recoverView(id)
-  }
-}
-
-function initializingView(
-  id: string,
-  { workspaceId, goal }: Pick<AiInfraRun, 'workspaceId' | 'goal'>,
-  location: string
-): AiInfraRun {
-  return {
-    id,
-    workspaceId,
-    goal,
-    phase: 'initialize',
-    status: 'running',
-    updatedAt: new Date().toISOString(),
-    location,
-    stages: []
-  }
-}
-
-async function recoverView(id: string): Promise<AiInfraRun> {
-  try {
-    return aiInfraRun.parse(await engine(id, 'status'))
-  } catch {
-    const spec = z
-      .object({
-        workspaceId: z.string(),
-        goal: z.string(),
-        executionTarget: z.object({ destination: z.string() }).optional()
-      })
-      .parse(JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8')))
-    return initializingView(id, spec, spec.executionTarget?.destination ?? 'local')
-  }
+function queueMutation(id: string, operation: () => Promise<AiInfraRun>) {
+  inFlightAdvance.delete(id)
+  return queueOperation(id, operation)
 }
 
 function clearTimer(id: string) {
@@ -121,9 +68,7 @@ function schedule(run: AiInfraRun, delayMs?: number) {
   const timer = setTimeout(
     () => {
       timers.delete(run.id)
-      void advanceWorkflow(run.id).catch((error: unknown) => {
-        reportFailures.set(run.id, errorMessage(error))
-      })
+      void advanceWorkflow(run.id).catch(() => {})
     },
     delayMs ?? (pollingReceiptsOnly ? 30_000 : 5000)
   )
@@ -141,23 +86,48 @@ export function stopWorkflowMonitor() {
 
 export async function resumeWorkflowMonitor() {
   for (const id of await runIds()) {
-    try {
-      const view = await recoverView(id)
-      await saveView(view)
-      schedule(view)
-    } catch (error) {
-      reportFailures.set(id, errorMessage(error))
-    }
+    await queueOperation(id, async () => {
+      try {
+        const admission = await readWorkflowAdmissionRecord(id)
+        if (admission.kind === 'fork' && admission.record.state === 'pending_bind') {
+          if (!warnedPending.has(id)) {
+            warnedPending.add(id)
+            console.warn('[AI Infra] Preserving a fork with an interrupted coordinator bind', id)
+          }
+          return
+        }
+        schedule(await recoverView(id, admission))
+      } catch (error) {
+        reportFailures.set(id, errorMessage(error))
+      }
+    })
   }
 }
 
 export async function listWorkflows(workspaceId: string) {
   const ids = await runIds()
-  const rows = await Promise.allSettled(ids.map(getWorkflow))
+  const rows = await Promise.allSettled(
+    ids.map((id) =>
+      queueOperation(id, async () => {
+        const admission = await readWorkflowAdmissionRecord(id)
+        if (admission.kind === 'fork' && admission.record.state === 'pending_bind') {
+          return undefined
+        }
+        if (
+          admission.kind !== 'missing' &&
+          admission.record.workspaceId !== undefined &&
+          admission.record.workspaceId !== workspaceId
+        ) {
+          return undefined
+        }
+        return reportedView(id, admission)
+      })
+    )
+  )
   return rows
     .flatMap((row, index) => {
       if (row.status === 'fulfilled') {
-        return [row.value]
+        return row.value ? [row.value] : []
       }
       console.warn('[AI Infra] Could not read run', ids[index], row.reason)
       return []
@@ -166,106 +136,121 @@ export async function listWorkflows(workspaceId: string) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
-export async function getWorkflow(id: string): Promise<AiInfraRun> {
-  const run = await cachedView(id)
-  const error = reportFailures.get(id)
-  return error ? { ...run, status: 'blocked', error } : run
+export function getWorkflow(id: string): Promise<AiInfraRun> {
+  return queueOperation(id, async () => reportedView(id, await readWorkflowAdmissionRecord(id)))
 }
 
-export async function createWorkflow(input: AiInfraCreate) {
-  const opusProvider = input.opusProvider ?? 'claude'
-  const prepared = await prepareLocalCoordinator(input.workspaceId, opusProvider)
-  const executionTarget = input.ssh ? await freezeExperimentTarget(input.ssh) : undefined
+export function createWorkflow(input: AiInfraCreate) {
   const id = randomUUID()
-  const parent = workflowProfileDirectory()
-  await mkdir(parent, { recursive: true, mode: 0o700 })
-  const canonicalProfileDir = dirname(await realpath(parent))
-  const native = await bindWorkflowRun(prepared, input.goal)
-  const template = input.template ?? 'vllm'
-  const skipFacts = input.skipFacts === true ? true : undefined
-  const spec = {
-    id,
-    workspace: prepared.workspace,
-    workspaceId: input.workspaceId,
-    goal: input.goal,
-    facts: input.facts,
-    opusProvider,
-    opusModel: prepared.opusModel,
-    template,
-    designRoute: input.designRoute,
-    executionTarget,
-    skipFacts,
-    ...native
-  }
-  const bytes = Buffer.from(JSON.stringify(spec))
-  if (bytes.length > CREATION_REQUEST_MAX_BYTES) {
-    throw new Error('The AI Infra run creation request exceeds its size limit.')
-  }
-  const directory = join(parent, id)
-  await mkdir(directory, { mode: 0o700 })
-  // The bound Run survives a failed Python initialization and can be retried without another coordinator.
-  await writeFile(join(directory, 'creation.json'), bytes, { mode: 0o600, flag: 'wx' })
-  const order = reserveWorkspaceDefaultsOrder(canonicalProfileDir, input.workspaceId)
-  await saveView(initializingView(id, input, executionTarget?.destination ?? 'local')).catch(() => {
-    console.warn('[AI Infra] Could not publish the initial run view.')
+  return queueMutation(id, async () => {
+    const { admission, spec } = await admitWorkflow(id, input)
+    return updateWorkflowView(id, admission, 'create', spec).catch((error: unknown) => {
+      reportFailures.set(id, errorMessage(error))
+      throw error
+    })
   })
-  const draft = {
-    opusProvider,
-    template,
-    designRoute: input.designRoute,
-    skipFacts,
-    ...(executionTarget ? { ssh: projectNormalizedSsh(executionTarget, input.ssh?.savedId) } : {})
+}
+
+export async function forkWorkflow(input: AiInfraFork) {
+  const prepared = await prepareFork(input)
+  const id = randomUUID()
+  return queueMutation(id, async () => {
+    const { bound, published } = await bindFork(id, input, prepared)
+    const initial = initializingView(id, bound, bound.location, bound.updatedAt)
+    await trySaveView(id, initial)
+    try {
+      return await publishFork(bound, { bound, published, runtime: prepared.runtime })
+    } catch (error: unknown) {
+      if (error instanceof StaleForkError) {
+        throw error
+      }
+      const message = errorMessage(error)
+      const admission: WorkflowAdmission = { kind: 'fork', record: bound }
+      try {
+        const recovered = await recoverView(id, admission)
+        if (recovered.phase !== 'initialize') {
+          schedule(recovered)
+          return recovered
+        }
+        reportFailures.set(id, message)
+        return { ...recovered, status: 'blocked', error: message }
+      } catch {
+        reportFailures.set(id, message)
+        return { ...initial, status: 'blocked', error: message }
+      }
+    }
+  })
+}
+
+async function publishFork(
+  record: BoundFork,
+  attempt?: Awaited<ReturnType<typeof bindFork>> & {
+    runtime: Awaited<ReturnType<typeof prepareFork>>['runtime']
   }
-  await Promise.all([
-    publishWorkflowDraft(canonicalProfileDir, id, draft),
-    publishWorkspaceDefaults(canonicalProfileDir, input.workspaceId, order, draft)
-  ])
-  return advanceWorkflow(id)
+) {
+  const reply = await executeFork(record, attempt?.runtime, attempt?.published)
+  if (reply.kind === 'stale') {
+    clearTimer(record.id)
+    return reply.run
+  }
+  return publishRun(record.id, { kind: 'fork', record }, reply.raw)
 }
 
 export function advanceWorkflow(id: string): Promise<AiInfraRun> {
-  const inflight = pending.get(id)
+  const inflight = inFlightAdvance.get(id)
   if (inflight) {
     return inflight
   }
-  const work = (async () => {
-    const before = await cachedView(id)
-    const initial = before.phase === 'initialize'
-    const request: unknown = initial
-      ? JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8'))
-      : {}
-    return updateWorkflowView(id, initial ? 'create' : 'collect', request)
-  })().catch((error: unknown) => {
-    reportFailures.set(id, errorMessage(error))
-    throw error
-  })
-  return trackMutation(id, work)
-}
-
-function trackMutation(id: string, operation: Promise<AiInfraRun>) {
-  const work = operation.finally(() => {
-    if (pending.get(id) === work) {
-      pending.delete(id)
+  const work = queueOperation(id, async () => {
+    try {
+      const admission = await readWorkflowAdmissionRecord(id)
+      const before = await currentView(id, admission)
+      if (before.errorCode === 'stale_fork_source') {
+        return before
+      }
+      if (before.phase === 'initialize') {
+        if (admission.kind === 'fork' && admission.record.state === 'bound') {
+          return await publishFork(admission.record)
+        }
+        if (admission.kind === 'creation') {
+          return await updateWorkflowView(id, admission, 'create', admission.raw)
+        }
+        throw new Error('The AI Infra run has no initialization request.')
+      }
+      return await updateWorkflowView(id, admission, 'collect')
+    } catch (error) {
+      reportFailures.set(id, errorMessage(error))
+      throw error
+    }
+  }).finally(() => {
+    if (inFlightAdvance.get(id) === work) {
+      inFlightAdvance.delete(id)
     }
   })
-  pending.set(id, work)
+  inFlightAdvance.set(id, work)
   return work
 }
 
-function queueMutation(id: string, operation: () => Promise<AiInfraRun>) {
-  return trackMutation(id, (pending.get(id) ?? Promise.resolve()).then(operation))
+function mutateRun(id: string, action: string, delayMs?: number) {
+  return queueMutation(id, async () => {
+    if (action === 'pause') {
+      clearTimer(id)
+    }
+    const admission = await readWorkflowAdmissionRecord(id)
+    return (
+      terminalAdmissionView(admission) ??
+      updateWorkflowView(id, admission, action, undefined, delayMs)
+    )
+  })
 }
 
 export function pauseWorkflow(id: string) {
   clearTimer(id)
-  return queueMutation(id, () => {
-    clearTimer(id)
-    return updateWorkflowView(id, 'pause')
-  })
+  return mutateRun(id, 'pause')
 }
 
 export function resumeWorkflow(id: string) {
-  return queueMutation(id, () => updateWorkflowView(id, 'resume', undefined, 0))
+  return mutateRun(id, 'resume', 0)
 }
 
 export function decideWorkflow(id: string, input: AiInfraDecision) {
@@ -273,53 +258,59 @@ export function decideWorkflow(id: string, input: AiInfraDecision) {
 }
 
 export function distillWorkflowLessons(id: string) {
-  return queueMutation(id, () => updateWorkflowView(id, 'meta-review'))
+  return mutateRun(id, 'meta-review')
 }
 
 async function applyDecision(id: string, input: AiInfraDecision) {
+  const admission = await readWorkflowAdmissionRecord(id)
+  const terminal = terminalAdmissionView(admission)
+  if (terminal) {
+    return terminal
+  }
   if (
-    input.designRoute === 'strict' ||
-    input.decision === 'retry' ||
-    input.decision === 'approve' ||
-    input.decision === 'develop'
+    isStrictPairPlatformSupported() &&
+    (input.designRoute === 'strict' ||
+      input.decision === 'retry' ||
+      input.decision === 'approve' ||
+      input.decision === 'develop')
   ) {
-    const designRoute =
-      input.designRoute ??
-      (await cachedView(id)).designRoute ??
-      z
-        .object({ designRoute: z.string() })
-        .parse(JSON.parse(await readFile(join(runDirectory(id), 'creation.json'), 'utf8')))
-        .designRoute
-    if (designRoute === 'strict' || input.gate === 'isolation') {
-      await freezeStrictPair(
-        runDirectory(id),
-        input.gate === 'isolation' && input.decision === 'retry'
-      )
+    const live = await recoverView(id, admission)
+    if (live.gate?.token === input.token && live.gate.id === input.gate) {
+      const designRoute =
+        input.designRoute ??
+        live.designRoute ??
+        (admission.kind === 'missing' ? undefined : admission.record.designRoute)
+      if (designRoute === 'strict' || input.gate === 'isolation') {
+        const directory = await resolveContainedProfileDirectory(runSegments(id))
+        await freezeStrictPair(
+          directory.path,
+          input.gate === 'isolation' && input.decision === 'retry'
+        )
+      }
     }
   }
-  return updateWorkflowView(id, 'decide', input)
+  return updateWorkflowView(id, admission, 'decide', input)
 }
 
-async function updateWorkflowView(id: string, action: string, input?: unknown, delayMs?: number) {
-  const run = aiInfraRun.parse(await engine(id, action, input))
-  await saveView(run)
+async function updateWorkflowView(
+  id: string,
+  admission: WorkflowAdmission,
+  action: string,
+  input?: unknown,
+  delayMs?: number
+) {
+  return publishRun(id, admission, await engine(id, action, input), delayMs)
+}
+
+async function publishRun(
+  id: string,
+  admission: WorkflowAdmission,
+  raw: unknown,
+  delayMs?: number
+) {
+  const run = assertRunIdentity(id, admission, aiInfraRun.parse(raw))
   reportFailures.delete(id)
+  await trySaveView(id, run)
   schedule(run, delayMs)
   return run
-}
-
-export async function readWorkflowArtifact(id: string, stageId: string, name: string) {
-  return workflowText.parse(await engine(id, 'artifact', { stageId, name })).text
-}
-
-export async function readWorkflowTaskContext(id: string, stageId: string) {
-  return aiInfraTaskContext.parse(await engine(id, 'context', { stageId }))
-}
-
-export async function readWorkflowTaskMaterial(id: string, stageId: string, name: string) {
-  return workflowText.parse(await engine(id, 'context-material', { stageId, name })).text
-}
-
-export async function readWorkflowIsolatedChat(id: string, stageId: string, cursor?: string) {
-  return aiInfraIsolatedChatPage.parse(await engine(id, 'isolated-chat', { stageId, cursor }))
 }

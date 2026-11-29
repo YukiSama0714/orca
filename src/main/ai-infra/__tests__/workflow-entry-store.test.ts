@@ -6,13 +6,19 @@ import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { aiInfraCreate, type AiInfraRun } from '../../../shared/ai-infra/workflow'
 import { getWorkflowDefaults, getWorkflowRunDraft } from '../workflow-entry-store'
+import type * as StrictPairConfig from '../strict-pair-config'
 import { createWorkflow, decideWorkflow } from '../workflow-service'
 
 const fixture = vi.hoisted(() => ({
   userData: '',
   profileDirectory: '',
   runProcess: vi.fn(),
+  strictPairSupported: vi.fn(() => true),
   beforeRename: vi.fn<(source: string, target: string) => Promise<void>>()
+}))
+vi.mock('../strict-pair-config', async (load) => ({
+  ...(await load<typeof StrictPairConfig>()),
+  isStrictPairPlatformSupported: fixture.strictPairSupported
 }))
 vi.mock('electron', () => ({
   app: { getPath: () => fixture.userData, getAppPath: () => process.cwd() }
@@ -90,6 +96,7 @@ beforeEach(async () => {
   fixture.profileDirectory = join(fixture.userData, 'profiles', 'local')
   await mkdir(fixture.profileDirectory, { recursive: true, mode: 0o700 })
   fixture.beforeRename.mockReset()
+  fixture.strictPairSupported.mockReturnValue(true)
   fixture.runProcess
     .mockReset()
     .mockImplementation(async ({ args, input: json }: { args: string[]; input: string }) => {
@@ -176,10 +183,14 @@ describe.skipIf(process.platform === 'win32')('workflow admission and persisted 
   it('keeps the later admission when the earlier initial view finishes after it', async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    fixture.beforeRename.mockImplementationOnce(async () => {
-      entered.resolve()
-      await release.promise
+    fixture.beforeRename.mockImplementation(async (_source, destination) => {
+      if (basename(destination) === 'view.json' && !enteredSettled) {
+        enteredSettled = true
+        entered.resolve()
+        await release.promise
+      }
     })
+    let enteredSettled = false
     const earlier = createWorkflow(aiInfraCreate.parse({ ...input, goal: 'Earlier' }))
     await entered.promise
     try {
@@ -196,13 +207,11 @@ describe.skipIf(process.platform === 'win32')('workflow admission and persisted 
   })
 
   it('recovers creation and publishes defaults when the first view and run draft fail', async () => {
-    fixture.beforeRename
-      .mockImplementation(async (_source, destination) => {
-        if (basename(destination) === 'draft.json') {
-          throw new Error('draft publication failed')
-        }
-      })
-      .mockRejectedValueOnce(new Error('initial view publication failed'))
+    fixture.beforeRename.mockImplementation(async (_source, destination) => {
+      if (['draft.json', 'view.json'].includes(basename(destination))) {
+        throw new Error('initial view or draft publication failed')
+      }
+    })
     const run = await createWorkflow(aiInfraCreate.parse({ ...input, skipFacts: false }))
     const root = join(fixture.profileDirectory, 'ai-infra', run.id)
     expect(JSON.parse(await readFile(join(root, 'creation.json'), 'utf8'))).not.toHaveProperty(
@@ -217,9 +226,11 @@ describe.skipIf(process.platform === 'win32')('workflow admission and persisted 
     await createWorkflow(aiInfraCreate.parse(input))
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    fixture.beforeRename.mockImplementationOnce(async () => {
-      entered.resolve()
-      await release.promise
+    fixture.beforeRename.mockImplementation(async (_source, destination) => {
+      if (basename(destination) === 'view.json') {
+        entered.resolve()
+        await release.promise
+      }
     })
     const earlier = createWorkflow(aiInfraCreate.parse({ ...input, designRoute: 'dual' }))
     await entered.promise
@@ -258,8 +269,7 @@ it.each(['G1', 'G2'])(
       join(fixture.profileDirectory, 'ai-infra', 'strict-pair.json'),
       'external config'
     )
-    const getuid = process.getuid
-    process.getuid = undefined
+    fixture.strictPairSupported.mockReturnValue(false)
     fixture.runProcess.mockImplementationOnce(
       async ({ args, input: payload }: { args: string[]; input: string }) => {
         expect(args.slice(3)).toEqual(['--root', dir, 'decide'])
@@ -278,17 +288,13 @@ it.each(['G1', 'G2'])(
         )
       }
     )
-    try {
-      await expect(
-        decideWorkflow(id, { gate, token: 'token', decision: 'approve', designRoute: 'strict' })
-      ).resolves.toMatchObject({
-        gate: { id: 'isolation', choices: ['retry', 'dual', 'single', 'stop'] }
-      })
-      await expect(readFile(join(dir, 'strict-pair.json'))).rejects.toMatchObject({
-        code: 'ENOENT'
-      })
-    } finally {
-      process.getuid = getuid
-    }
+    await expect(
+      decideWorkflow(id, { gate, token: 'token', decision: 'approve', designRoute: 'strict' })
+    ).resolves.toMatchObject({
+      gate: { id: 'isolation', choices: ['retry', 'dual', 'single', 'stop'] }
+    })
+    await expect(readFile(join(dir, 'strict-pair.json'))).rejects.toMatchObject({
+      code: 'ENOENT'
+    })
   }
 )

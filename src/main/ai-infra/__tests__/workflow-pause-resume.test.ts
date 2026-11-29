@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { AiInfraRun } from '../../../shared/ai-infra/workflow'
 import {
@@ -13,7 +13,18 @@ import {
 
 const fixture = vi.hoisted(() => ({
   directory: '',
+  userData: '',
   engine: vi.fn<(script: string, args: string[]) => Promise<AiInfraRun>>()
+}))
+vi.mock('../../startup/main-process-state', () => ({
+  mainProcessState: {
+    get activeOrcaProfile() {
+      return { profileDirectory: dirname(fixture.directory) }
+    }
+  }
+}))
+vi.mock('../../orca-profiles/profile-storage-paths', () => ({
+  getProfileUserDataPath: () => fixture.userData
 }))
 vi.mock('../workflow-process', () => ({
   workflowProfileDirectory: () => fixture.directory,
@@ -25,7 +36,8 @@ let run: AiInfraRun
 let view: string
 
 beforeEach(async () => {
-  fixture.directory = await mkdtemp(join(tmpdir(), 'orca-workflow-pause-'))
+  fixture.userData = await mkdtemp(join(await realpath(tmpdir()), 'orca-workflow-pause-'))
+  fixture.directory = join(fixture.userData, 'profiles', 'local', 'ai-infra')
   fixture.engine.mockReset()
   run = {
     id: randomUUID(),
@@ -38,14 +50,14 @@ beforeEach(async () => {
     stages: []
   }
   const root = join(fixture.directory, run.id)
-  await mkdir(root)
+  await mkdir(root, { recursive: true, mode: 0o700 })
   view = join(root, 'view.json')
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
 })
 
 afterEach(async () => {
   vi.useRealTimers()
-  await rm(fixture.directory, { recursive: true, force: true })
+  await rm(fixture.userData, { recursive: true, force: true })
 })
 
 it('cancels both the pending poll and the poll scheduled by an in-flight advance', async () => {
@@ -90,7 +102,7 @@ it('cancels both the pending poll and the poll scheduled by an in-flight advance
 
 it('publishes the resumed view before collecting on the next timer tick', async () => {
   const collecting = Promise.withResolvers<void>()
-  await writeFile(view, JSON.stringify({ ...run, status: 'paused' }))
+  await writeFile(view, JSON.stringify({ ...run, status: 'paused' }), { mode: 0o600 })
   fixture.engine.mockImplementation(async (_script, [, , action]) => {
     if (action === 'resume') {
       return run
@@ -112,7 +124,7 @@ it('publishes the resumed view before collecting on the next timer tick', async 
 })
 
 it('recovers a persisted pause on startup even when the cached view says running', async () => {
-  await writeFile(view, JSON.stringify(run))
+  await writeFile(view, JSON.stringify(run), { mode: 0o600 })
   fixture.engine.mockResolvedValueOnce({ ...run, status: 'paused' })
 
   await resumeWorkflowMonitor()

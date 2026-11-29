@@ -123,6 +123,36 @@ export const aiInfraDecision = lazyZodSchema(() =>
   })
 )
 
+export const aiInfraFork = lazyZodSchema(() =>
+  z.strictObject({
+    sourceRunId: z.uuid(),
+    workspaceId: aiInfraCreate.shape.workspaceId,
+    goal: aiInfraCreate.shape.goal.optional(),
+    designRoute: aiInfraCreate.shape.designRoute,
+    opusProvider: aiInfraCreate.shape.opusProvider
+  })
+)
+export type AiInfraFork = z.infer<typeof aiInfraFork>
+
+export const AI_INFRA_MAX_FAMILY_RUNS = 32
+export const aiInfraCompareFamilyRequest = lazyZodSchema(() =>
+  z.strictObject({
+    primaryRunId: z.uuid(),
+    runIds: z.array(z.uuid()),
+    workspaceId: aiInfraCreate.shape.workspaceId
+  })
+)
+export type AiInfraCompareFamilyRequest = z.infer<typeof aiInfraCompareFamilyRequest>
+
+export const aiInfraFamilyComparison = lazyZodSchema(() =>
+  z.strictObject({
+    baselineFamilyKey: z.string(),
+    variantCount: z.number().int().nonnegative(),
+    text: z.string()
+  })
+)
+export type AiInfraFamilyComparison = z.infer<typeof aiInfraFamilyComparison>
+
 export const aiInfraRun = lazyZodSchema(() =>
   z.object({
     id: z.string(),
@@ -131,9 +161,19 @@ export const aiInfraRun = lazyZodSchema(() =>
     status: z.string(),
     phase: z.string(),
     designRoute: z.enum(routes).optional(),
+    template: z.enum(templates).optional(),
+    opusProvider: z.enum(opusProviders).optional(),
     updatedAt: z.string(),
     location: z.string(),
     error: z.string().optional(),
+    errorCode: z.enum(['stale_fork_source']).optional(),
+    staleForkSourceRunId: z.uuid().optional(),
+    canForkBaseline: z.boolean().optional(),
+    hasVariantComparison: z.boolean().optional(),
+    baselineFamilyKey: z.string().optional(),
+    forkedFrom: z
+      .object({ sourceRun: z.string(), rootRunId: z.uuid(), parentRunId: z.uuid() })
+      .optional(),
     canDistillLessons: z.boolean().optional(),
     hasExperimentLedger: z.boolean().optional(),
     gate: z
@@ -175,6 +215,7 @@ export const aiInfraRun = lazyZodSchema(() =>
         resolvedModel: z.string().optional(),
         provider: z.string().optional(),
         status: z.string(),
+        imported: z.boolean().optional(),
         session: z.string().optional(),
         dispatchId: z.string().optional(),
         chatVisibility: z.enum(['awaiting_pair', 'isolated']).optional(),
@@ -229,9 +270,11 @@ export type AiInfraApi = {
   list(workspaceId: string): Promise<AiInfraRun[]>
   get(id: string): Promise<AiInfraRun>
   getDefaults(workspaceId: string): Promise<AiInfraRunDefaults | null>
-  getRunDraft(id: string): Promise<AiInfraRunDraft>
+  getRunDraft(id: string, workspaceId: string): Promise<AiInfraRunDraft>
   preflight(input: AiInfraPreflightRequest): Promise<AiInfraPreflight>
   create(input: AiInfraCreate): Promise<AiInfraRun>
+  fork(input: AiInfraFork): Promise<AiInfraRun>
+  compareFamily(input: AiInfraCompareFamilyRequest): Promise<AiInfraFamilyComparison>
   advance(id: string): Promise<AiInfraRun>
   pause(id: string): Promise<AiInfraRun>
   resume(id: string): Promise<AiInfraRun>
