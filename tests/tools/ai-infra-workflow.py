@@ -1228,6 +1228,83 @@ class CandidateWorkflow(unittest.TestCase):
         self.seal("metrics", draft=research)
         self.decide("approve", criteria=criteria, **decision)
 
+    def test_status_reads_committed_state_during_a_live_rollback_writer(self):
+        self.initialize()
+        dbpath = self.root / "workflow.sqlite"
+        journal = self.root / "workflow.sqlite-journal"
+        with closing(sqlite3.connect(dbpath)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE workflow SET body='{}' WHERE id=1")
+            self.assertTrue(journal.is_file())
+            self.assertEqual(engine.operate(self.root, "status", {"allowUninitialized": True}), self.run)
+            self.assertTrue(journal.is_file())
+
+    @unittest.skipUnless(os.name == "posix" and os.getuid() != 0, "requires POSIX directory permissions")
+    def test_hot_rollback_recovery_rejects_readonly_run_without_touching_bytes(self):
+        self.initialize()
+        dbpath = self.root / "workflow.sqlite"
+        journal = self.root / "workflow.sqlite-journal"
+        subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("CREATE TABLE payload (body BLOB)")
+db.executemany("INSERT INTO payload VALUES (zeroblob(4096))", [()] * 100)
+db.commit()
+db.execute("PRAGMA cache_size=1")
+db.execute("PRAGMA cache_spill=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE workflow SET body='{}' WHERE id=1")
+db.execute("UPDATE payload SET body=randomblob(4096)")
+os._exit(0)
+""", str(dbpath)], check=True, timeout=10)
+        self.assertEqual(journal.read_bytes()[:8], bytes.fromhex("d9d505f920a163d7"))
+        before = (dbpath.read_bytes(), journal.read_bytes())
+        self.assertEqual(engine.operate(self.root, "status", {"allowUninitialized": True}), {"needsRollback": True})
+        self.assertEqual((dbpath.read_bytes(), journal.read_bytes()), before)
+        self.root.chmod(0o500)
+        try:
+            with self.assertRaisesRegex(ValueError, "requires a writable directory"):
+                engine.operate(self.root, "recover-status", {})
+            self.assertEqual((dbpath.read_bytes(), journal.read_bytes()), before)
+            with patch.object(sqlite3, "SQLITE_READONLY_ROLLBACK", None, create=True):
+                with self.assertRaises(sqlite3.OperationalError):
+                    engine.operate(self.root, "status", {"allowUninitialized": True})
+        finally:
+            self.root.chmod(0o700)
+        self.assertEqual(engine.operate(self.root, "recover-status", {}), self.run)
+        self.assertFalse(journal.exists())
+
+    def test_status_recognizes_zero_row_and_rejects_linked_database_or_journal(self):
+        self.root.mkdir()
+        status = {"allowUninitialized": True}
+        self.assertEqual(engine.operate(self.root, "status", status), {"uninitialized": True})
+        dbpath = self.root / "workflow.sqlite"
+        dbpath.touch()
+        self.assertEqual(engine.operate(self.root, "status", status), {"uninitialized": True})
+        with closing(sqlite3.connect(dbpath)) as db:
+            db.execute("PRAGMA page_size=4096")
+            db.execute(engine.WORKFLOW_TABLE)
+        self.assertEqual(dbpath.stat().st_size, 8192)
+        self.assertEqual(engine.operate(self.root, "status", status), {"uninitialized": True})
+        self.assertEqual(engine.operate(self.root, "recover-status", {}), {"uninitialized": True})
+        if os.name != "posix":
+            return
+        create = {"id": "infra-check", "workspace": str(self.workspace), "workspaceId": "folder-x",
+                  "terminal": "terminal_fixture", "runId": "run_fixture", "goal": "Existing Run"}
+        outside = self.root.parent / "external.sqlite"
+        dbpath.replace(outside)
+        dbpath.symlink_to(outside)
+        actions = (("status", status), ("create", create), ("recover-status", {}))
+        for action, request in actions:
+            with self.assertRaisesRegex(ValueError, "symlink artifact: workflow.sqlite"):
+                engine.operate(self.root, action, request)
+        dbpath.unlink()
+        outside.replace(dbpath)
+        (self.root / "workflow.sqlite-journal").symlink_to(outside)
+        for action, request in actions:
+            with self.assertRaisesRegex(ValueError, "symlink artifact: workflow.sqlite-journal"):
+                engine.operate(self.root, action, request)
+
     def test_status_reports_design_route_after_g1_switch(self):
         self.initialize(designRoute="single")
         self.assertEqual(engine.operate(self.root, "status", {})["designRoute"], "single")
@@ -1705,13 +1782,24 @@ class CandidateWorkflow(unittest.TestCase):
 
     def test_prepared_fork_retries_the_same_snapshot_after_the_source_replans(self):
         self.frozen_source()
-        dest, req = self.fork_target("retry")
+        pin = engine.operate(self.root, "inspect-baseline", {})["snapshotSha256"]
+        dest, req = self.fork_target("retry", expectedSnapshotSha256=pin, goal="Variant",
+                                    designRoute="single", opusProvider="claude", opusModel="opus")
         key = self.run["baselineFamilyKey"]
         with patch.object(engine, "_publish_fork", side_effect=InterruptedError("after checkpoint")):
             with self.assertRaises(InterruptedError):
                 engine.operate(dest, "fork", req)
         checkpoint = dest / "origin/fork-checkpoint.json"
         raw = checkpoint.read_bytes()
+        self.assertNotIn("expectedSnapshotSha256", json.loads(raw)["request"])
+        nested = self.pilot.work / "prepared"
+        (nested / "origin").mkdir(parents=True)
+        shutil.copy(checkpoint, nested / "origin")
+        shutil.copy(dest / "origin/fork-request.json", nested / "origin")
+        before = tree_files(nested)
+        with self.assertRaisesRegex(ValueError, "overlaps the source work area"):
+            engine.operate(nested, "fork", req)
+        self.assertEqual(tree_files(nested), before)
         self.decide("replan_baseline", note="Advance the source only")
         with self.assertRaisesRegex(ValueError, "request differs"):
             engine.operate(dest, "fork", {**req, "goal": "Changed"})
@@ -1730,6 +1818,76 @@ class CandidateWorkflow(unittest.TestCase):
         run = engine.operate(dest, "fork", req)
         self.assertEqual(run["baselineFamilyKey"], key)
         self.assertEqual(run["decisions"], [])
+        self.assertEqual(engine.operate(dest, "fork", req), run)
+
+    def test_snapshot_pins_reject_a_changed_source_only_after_destination_classification(self):
+        self.frozen_source()
+        inspected = engine.operate(self.root, "inspect-baseline", {})
+        self.assertEqual(inspected["id"], "infra-check")
+        self.assertEqual(inspected["workspaceId"], "folder-x")
+        self.assertEqual(inspected["template"], "vllm")
+        self.assertEqual(inspected["baselineFamilyKey"], self.run["baselineFamilyKey"])
+        self.assertEqual(inspected["executionTarget"], None)
+        pin = inspected["snapshotSha256"]
+        self.assertRegex(pin, "^[0-9a-f]{64}$")
+        self.assertEqual(engine.operate(self.root, "compare-family",
+                                       {"roots": [], "expectedWorkspaceId": "folder-x"})["variantCount"], 1)
+        with self.assertRaisesRegex(ValueError, "different workspace"):
+            engine.operate(self.root, "compare-family", {"roots": [], "expectedWorkspaceId": "foreign"})
+        self.write_state({**self.state(), "workspaceId": "foreign"})
+        with self.assertRaisesRegex(ValueError, "workspace differs from frozen metadata"):
+            engine.operate(self.root, "inspect-baseline", {})
+        self.write_state({**self.state(), "workspaceId": "folder-x"})
+
+        occupied, req = self.fork_target("occupied", expectedSnapshotSha256="0" * 64)
+        normal = {key: req[key] for key in ("id", "workspace", "workspaceId", "terminal", "runId")}
+        engine.operate(occupied, "create", {**normal, "goal": "Existing Run"})
+        before = tree_files(occupied)
+        with self.assertRaisesRegex(ValueError, "fork destination already belongs to a Run"):
+            engine.operate(occupied, "fork", req)
+        self.assertEqual(tree_files(occupied), before)
+        self.decide("amend_criteria", note="Measure the tail", criteria="Measure p99 consistently")
+        amended, req = self.fork_target("amended", expectedSnapshotSha256=pin)
+        self.assertEqual(engine.operate(amended, "fork", req), {
+            "staleSnapshot": True,
+            "error": "Source baseline or criteria changed since inspection. Refresh and start a new fork.",
+        })
+        self.assertFalse((amended / "origin").exists())
+        pin = engine.operate(self.root, "inspect-baseline", {})["snapshotSha256"]
+        self.decide("replan_baseline", note="Repeat at a fixed arrival rate")
+        pending, req = self.fork_target("pending", expectedSnapshotSha256=pin)
+        self.assertEqual(engine.operate(pending, "fork", req), {
+            "staleSnapshot": True,
+            "error": "Source baseline started a replan since inspection. Refresh and start a new fork after replanning completes.",
+        })
+        self.assertFalse((pending / "origin").exists())
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        self.assertTrue(engine.operate(pending, "fork", req)["staleSnapshot"])
+
+    def test_fresh_fork_preflights_source_work_and_charges_request_once(self):
+        self.frozen_source()
+        _, req = self.fork_target("nested")
+        nested = self.pilot.work / "nested"
+        with self.assertRaisesRegex(ValueError, "overlaps the source work area"):
+            engine.operate(nested, "fork", req)
+        self.assertFalse(nested.exists())
+        request_path = self.root / "origin/request.json"
+        raw = request_path.read_bytes()
+        dest, req = self.fork_target("bounded")
+        request_path.write_bytes(raw + b" " * (4 * 1024 * 1024))
+        with self.assertRaisesRegex(ValueError, "file exceeds read budget: request.json"):
+            engine.operate(dest, "fork", req)
+        self.assertFalse(dest.exists())
+        request_path.write_bytes(raw)
+        budget = comparison.ReadBudget()
+        baseline_snapshot.verify_source_baseline(self.root, budget=budget)
+        consumed = comparison.MAX_TOTAL_INPUT_BYTES - budget.remaining_bytes
+        with patch.object(comparison, "MAX_TOTAL_INPUT_BYTES", consumed), \
+                patch.object(comparison, "MAX_VERIFIED_FILES", budget.files):
+            pin = engine.operate(self.root, "inspect-baseline", {})["snapshotSha256"]
+            self.assertEqual(engine.operate(dest, "fork", {**req, "expectedSnapshotSha256": pin})["phase"], "G2")
 
     def test_readonly_family_rejects_wrong_template_family_and_wal_primary(self):
         self.frozen_source()
@@ -1757,7 +1915,8 @@ class CandidateWorkflow(unittest.TestCase):
             self.assertEqual(database.execute("PRAGMA journal_mode=wal").fetchone(), ("wal",))
         files = tree_files(root)
         self.assertNotIn("workflow.sqlite-wal", files)
-        for action, request in (("compare-family", {"roots": []}),
+        for action, request in (("status", {"allowUninitialized": True}), ("create", req),
+                                ("recover-status", {}), ("compare-family", {"roots": []}),
                                 ("artifact", {"stageId": "__run__", "name": "variant-comparison.md"})):
             with self.assertRaisesRegex(ValueError, "WAL-mode workflow database"):
                 engine.operate(root, action, request)
@@ -1775,7 +1934,8 @@ class CandidateWorkflow(unittest.TestCase):
         dest, request = self.fork_target("no-source")
         with self.assertRaisesRegex(ValueError, "remote source checkout"):
             engine.operate(dest, "fork", request)
-        self.assertFalse(dest.exists())
+        self.assertFalse((dest / "origin").exists())
+        self.assertEqual(engine.operate(dest, "status", {"allowUninitialized": True}), {"uninitialized": True})
 
     def test_fork_read_budget_stops_at_plan_edges_and_frozen_facts(self):
         self.frozen_source()

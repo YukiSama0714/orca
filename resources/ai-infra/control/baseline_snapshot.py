@@ -28,6 +28,10 @@ FAMILY_FIELDS = (
 )
 
 
+class PendingBaselineReplanError(ValueError):
+    pass
+
+
 def _check_physical_dir(path, label):
     path = Path(path)
     require(not path.is_symlink() and path.is_dir(), label + " must be a physical directory")
@@ -44,8 +48,23 @@ def _validate_sqlite_rollback_db(root):
     return dbpath
 
 
+def validate_workflow_database(root):
+    dbpath = root / "workflow.sqlite"
+    journal = root / "workflow.sqlite-journal"
+    if os.path.lexists(journal):
+        safe_file(root, journal.name)
+    if not os.path.lexists(dbpath):
+        return False
+    safe_file(root, dbpath.name)
+    if not dbpath.stat().st_size:
+        return False
+    _validate_sqlite_rollback_db(root)
+    return True
+
+
 def _read_sqlite_state_readonly(root, budget):
-    dbpath = _validate_sqlite_rollback_db(root)
+    require(validate_workflow_database(root), "no AI Infra run at selected location")
+    dbpath = root / "workflow.sqlite"
     limit = min(MAX_SQLITE_ROW_BYTES, budget.remaining_bytes)
     with closing(sqlite3.connect(dbpath.resolve().as_uri() + "?mode=ro", timeout=15, uri=True)) as db:
         require(db.execute("PRAGMA encoding").fetchone() == ("UTF-8",), "workflow database is not UTF-8")
@@ -209,7 +228,7 @@ def _verify_baseline_refs(fork, records):
     return baseline, replica
 
 
-def verify_source_baseline(source_root, *, budget=None):
+def verify_source_baseline(source_root, *, budget=None, preloaded_request=None):
     root = _check_physical_dir(source_root, "source Run")
     budget = budget if budget is not None else ReadBudget()
     state = _read_sqlite_state_readonly(root, budget)
@@ -231,11 +250,12 @@ def verify_source_baseline(source_root, *, budget=None):
     initialized = record("control/initialized.json")
     require(initialized["input_lock_sha256"] == digest(lock_bytes) and meta == record("control/run-meta.json"),
             "source input lock or run metadata changed")
-    request = record("origin/request.json")
+    request = record("origin/request.json") if preloaded_request is None else json.loads(preloaded_request)
     run_dir_id, native_id = stage_id(state["id"]), identity(meta["run"])
     require((request["id"], request["runId"], request["workspace"], request["workspaceId"], request["terminal"])
             == (run_dir_id, native_id, meta["workspace"], meta["workspaceId"], meta["terminal"]),
             "source Run request differs from frozen metadata")
+    require(state.get("workspaceId") == request["workspaceId"], "source Run workspace differs from frozen metadata")
     anchor = record("control/store/anchor/anchor.json")
     for field in ("workflow_version", "workflow_sha256", "goal_sha256", "execution_target_sha256", "baseline_fork_sha256"):
         require((field in lock) == (field in anchor) and lock.get(field) == anchor.get(field) == initialized.get(field),
@@ -281,6 +301,8 @@ def verify_source_baseline(source_root, *, budget=None):
                 and installed["source_goal_sha256"] == lock["source_goal_sha256"], "fork inputs differ from the canonical baseline")
         raw("control/source-goal.md", installed["source_goal_sha256"])
         refs = {"replication": installed["replication_ref"]}
+        if has_pending_replan(state, refs["replication"]):
+            raise PendingBaselineReplanError("source Run has an uncommitted baseline replan")
         if installed["analysis_ref"] is not None:
             refs["analysis"] = installed["analysis_ref"]
         parents(refs, installed)
@@ -294,7 +316,8 @@ def verify_source_baseline(source_root, *, budget=None):
         replication = latest_optional(state, "replication")
         require(replication and replication.get("summarySha"), "source Run has no committed baseline comparison")
         rep_ref = {"stage": replication["id"], "sha256": replication["sha256"]}
-        require(not has_pending_replan(state, rep_ref, plan_ref["stage"]), "source Run has an uncommitted baseline replan")
+        if has_pending_replan(state, rep_ref, plan_ref["stage"]):
+            raise PendingBaselineReplanError("source Run has an uncommitted baseline replan")
         replica = parents({"replication": rep_ref})["replication"]
         require(replica["parents"]["plan"] == plan_ref, "replication is for an older baseline plan")
         baseline_ref, approval_ref = (replica["parents"][key] for key in ("baseline", "approval"))
@@ -410,7 +433,17 @@ def collect_verified_family_variants(member_root, expected_family, budget, *, ve
     return verified_rows
 
 
-def compare_family(root, roots, *, single=False):
+def inspect_baseline(root):
+    snapshot = verify_source_baseline(root)
+    state, request, manifest = (snapshot[key] for key in ("state", "request", "manifest"))
+    return {**{key: state[key] for key in ("id", "workspaceId", "goal", "location", "designRoute")},
+            "template": manifest["template"], "opusProvider": request.get("opusProvider", "claude"),
+            "executionTarget": request.get("executionTarget"),
+            "baselineFamilyKey": manifest["baseline_family_key"],
+            "snapshotSha256": digest(admission.encode(manifest))}
+
+
+def compare_family(root, roots, *, single=False, expected_workspace_id=None):
     require(isinstance(roots, list), "family roots must be a list")
     primary = _check_physical_dir(root, "primary Run")
     members = {primary: None}
@@ -423,8 +456,12 @@ def compare_family(root, roots, *, single=False):
     manifest = verified["manifest"]
     variants = []
     for member in members:
+        snapshot = verified if member == primary else verify_source_baseline(member, budget=budget)
+        if expected_workspace_id is not None:
+            require(snapshot["state"]["workspaceId"] == snapshot["request"]["workspaceId"] == expected_workspace_id,
+                    "Run belongs to a different workspace")
         variants.extend(collect_verified_family_variants(
-            member, manifest, budget, verified=verified if member == primary else None,
+            member, manifest, budget, verified=snapshot,
             remaining=MAX_VARIANTS - len(variants),
         ))
     require(not single or any(v["verdict"] in ("passed", "failed", "inconclusive") for v in variants),

@@ -18,7 +18,10 @@ from native_driver import activity_ms
 from materials import checked_name, digest, immutable, install_inputs, physical_subdir
 import admission
 from admission import safe_file
-from baseline_snapshot import _validate_sqlite_rollback_db, compare_family, has_pending_replan, verify_source_baseline
+from baseline_snapshot import (
+    PendingBaselineReplanError, _check_physical_dir, compare_family, has_pending_replan, inspect_baseline,
+    validate_workflow_database, verify_source_baseline,
+)
 from comparison import ReadBudget, environment_drift, environment_note
 from development import git, commit, checkout
 from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_bytes, record_entry
@@ -38,6 +41,7 @@ LEDGER_STAGES = {
     "code_review": "code_review", "candidate_verification": "verification", "assessment": "assessment",
 }
 WORKFLOW_TABLE = "CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
+FORK_NON_REQUEST_KEYS = frozenset(("sourceRoot", "expectedSnapshotSha256"))
 
 
 def _max_stage_seq(stages):
@@ -239,9 +243,11 @@ def _overlaps(left, right):
 def _fork_request(req):
     mandatory = {"id", "workspaceId", "workspace", "terminal", "runId", "sourceRoot"}
     require(isinstance(req, dict) and mandatory <= req.keys()
-            and req.keys() <= mandatory | {"goal", "designRoute", "opusProvider", "opusModel"},
+            and req.keys() <= mandatory | {"goal", "designRoute", "opusProvider", "opusModel", "expectedSnapshotSha256"},
             "fork needs Run and workspace identities and cannot override frozen inputs")
     require(all(isinstance(value, str) and value.strip() for value in req.values()), "fork fields must be nonblank strings")
+    if "expectedSnapshotSha256" in req:
+        admission.hash_format(req["expectedSnapshotSha256"])
     stage_id(req["id"])
     stage_id(req["runId"])
     source = Path(req["sourceRoot"])
@@ -261,7 +267,7 @@ def _fork_checkpoint(req, snapshot):
     require(req["id"] not in (manifest["root_run_dir_id"], source["id"])
             and req["runId"] not in (manifest["source_run"], source_request["runId"]),
             "fork requires new Run identities")
-    request = {key: value for key, value in req.items() if key != "sourceRoot"}
+    request = {key: value for key, value in req.items() if key not in FORK_NON_REQUEST_KEYS}
     request.update(template=manifest["template"], goal=req.get("goal", source["goal"]))
     if manifest["source_execution_target_sha256"] is not None:
         request["executionTarget"] = source_request["executionTarget"]
@@ -349,6 +355,7 @@ def _publish_fork(root, checkpoint, manifest):
 
 
 def fork_run(root, req):
+    budget = ReadBudget()
     require(not root.is_symlink(), "fork destination cannot be a symlink")
     root = root.resolve()
     req = _fork_request(req)
@@ -363,24 +370,30 @@ def fork_run(root, req):
         require(load(safe_file(root, "origin/fork-request.json")) == req, "fork request differs from the prepared snapshot")
         checkpoint = load(safe_file(root, "origin/fork-checkpoint.json"))
         manifest = admission.validate_baseline_fork(checkpoint["fork_manifest"])
+        require("expectedSnapshotSha256" not in req or
+                digest(admission.encode(manifest)) == req["expectedSnapshotSha256"],
+                "fork checkpoint differs from its inspected snapshot")
         require(checkpoint["source_root"] == req["sourceRoot"] and
                 digest(encoded(checkpoint["criteria"])) == manifest["inherited_criteria_sha256"],
                 "fork checkpoint differs from its pinned source or criteria")
-        require(all(checkpoint["request"].get(key) == value for key, value in req.items() if key != "sourceRoot")
+        require(all(checkpoint["request"].get(key) == value for key, value in req.items()
+                    if key not in FORK_NON_REQUEST_KEYS)
                 and checkpoint["request"]["template"] == manifest["template"],
                 "fork checkpoint differs from its normalized request")
         return checkpoint
 
-    checkpoint = (load_checkpoint() if os.path.lexists(checkpoint_path) else
-                  _fork_checkpoint(req, verify_source_baseline(source)))
-    require(not any(_overlaps(destination, Path(checkpoint["source_work"])) for destination in (root, work)),
+    source_req_raw = None
+    if os.path.lexists(checkpoint_path):
+        source_work = Path(load_checkpoint()["source_work"])
+    else:
+        source_req_raw = budget.read_file(safe_file(_check_physical_dir(source, "source Run"), "origin/request.json"))
+        source_request = json.loads(source_req_raw)
+        source_work = Path(source_request["workspace"]).resolve() / ".orca" / "ai-infra" / stage_id(source_request["id"])
+    require(not any(_overlaps(destination, source_work) for destination in (root, work)),
             "fork destination overlaps the source work area")
     root.mkdir(parents=True, exist_ok=True)
     dbpath = root / "workflow.sqlite"
-    if os.path.lexists(dbpath):
-        safe_file(root, "workflow.sqlite")
-        if dbpath.stat().st_size:
-            _validate_sqlite_rollback_db(root)
+    validate_workflow_database(root)
     with closing(sqlite3.connect(dbpath, timeout=15)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute(WORKFLOW_TABLE)
@@ -390,6 +403,21 @@ def fork_run(root, req):
         else:
             require(not record and not any(os.path.lexists(root / name) for name in
                     ("origin/request.json", "control/input-lock.json")), "fork destination already belongs to a Run")
+            try:
+                snapshot = verify_source_baseline(source, budget=budget, preloaded_request=source_req_raw)
+            except PendingBaselineReplanError:
+                if "expectedSnapshotSha256" not in req:
+                    raise
+                db.rollback()
+                return {"staleSnapshot": True, "error": "Source baseline started a replan since inspection. "
+                        "Refresh and start a new fork after replanning completes."}
+            if ("expectedSnapshotSha256" in req
+                    and digest(admission.encode(snapshot["manifest"])) != req["expectedSnapshotSha256"]):
+                db.rollback()
+                return {"staleSnapshot": True, "error": "Source baseline or criteria changed since inspection. "
+                        "Refresh and start a new fork."}
+            checkpoint = _fork_checkpoint(req, snapshot)
+        require(Path(checkpoint["source_work"]) == source_work, "fork source work area changed")
         manifest = checkpoint["fork_manifest"]
         sha = digest(admission.encode(manifest))
         if record:
@@ -1290,6 +1318,8 @@ def shown(root, state):
             "updatedAt",
             "location",
             "designRoute",
+            "template",
+            "opusProvider",
             "gate",
             "error",
         )
@@ -1390,30 +1420,69 @@ def artifact(root, state, req):
     return {"text": data.decode("utf-8")}
 
 
+def _can_recover_db(root, dbpath, journal):
+    return (os.access(root, os.W_OK | os.X_OK) and os.access(dbpath, os.R_OK | os.W_OK)
+            and (journal is None or os.access(journal, os.R_OK | os.W_OK)))
+
+
+def _is_hot_rollback_error(exc, root):
+    code = getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", None)
+    if code is not None:
+        return getattr(exc, "sqlite_errorcode", None) == code
+    if str(exc).lower() != "attempt to write a readonly database":
+        return False
+    try:
+        journal = safe_file(root, "workflow.sqlite-journal")
+        with journal.open("rb") as file:
+            return (file.read(8) == b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+                    and _can_recover_db(root, root / "workflow.sqlite", journal))
+    except (OSError, ValueError):
+        return False
+
+
 def operate(root, action, req):
     root = Path(root)
     require(not root.is_symlink(), "run folder cannot be a symlink")
     root = root.resolve()
     if action == "fork":
         return fork_run(root, req)
-    if action == "compare-family":
-        return compare_family(root, req["roots"])
-    if action == "artifact" and req["stageId"] == "__run__" and req["name"] == "variant-comparison.md":
-        return artifact(root, None, req)
     if action == "create":
         req = normalize_create_request(req)
         root.mkdir(parents=True, exist_ok=True)
     require(root.is_dir() and not root.is_symlink(), "run folder does not exist")
     dbpath = root / "workflow.sqlite"
+    initialized_db = validate_workflow_database(root)
+    if action == "inspect-baseline":
+        return inspect_baseline(root)
+    if action == "compare-family":
+        return compare_family(root, req["roots"], expected_workspace_id=req.get("expectedWorkspaceId"))
+    if action == "artifact" and req["stageId"] == "__run__" and req["name"] == "variant-comparison.md":
+        return artifact(root, None, req)
+    allow_uninitialized = action == "status" and req.get("allowUninitialized") is True
+    if not initialized_db and allow_uninitialized:
+        return {"uninitialized": True}
     if action != "create":
-        require(dbpath.is_file(), "no AI Infra run at selected location")
+        require(initialized_db, "no AI Infra run at selected location")
+    if action == "recover-status":
+        journal = root / "workflow.sqlite-journal"
+        require(_can_recover_db(root, dbpath, journal if os.path.lexists(journal) else None),
+                "workflow rollback recovery requires a writable directory, database and journal")
     readonly = action in ("status", "artifact", "context", "context-material", "isolated-chat")
     uri = dbpath.resolve().as_uri() + "?mode=ro" if readonly else str(dbpath)
     with closing(sqlite3.connect(uri, timeout=15, uri=readonly)) as db, db:
-        if action == "create":
-            db.execute(WORKFLOW_TABLE)
         if not readonly:
             db.execute("BEGIN IMMEDIATE")
+        if action == "create":
+            db.execute(WORKFLOW_TABLE)
+        if allow_uninitialized or action == "recover-status":
+            try:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow'").fetchone()
+                row = db.execute("SELECT body FROM workflow WHERE id=1").fetchone() if table else None
+            except sqlite3.OperationalError as exc:
+                if allow_uninitialized and _is_hot_rollback_error(exc, root):
+                    return {"needsRollback": True}
+                raise
+            return shown(root, json.loads(row[0])) if row else {"uninitialized": True}
         record = db.execute("SELECT body FROM workflow WHERE id=1").fetchone()
         state = json.loads(record[0]) if record else None
         if action == "create":
@@ -1478,7 +1547,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "action",
         choices=("create", "status", "advance", "collect", "pause", "resume", "decide", "artifact",
-                 "context", "context-material", "isolated-chat", "meta-review", "fork", "compare-family"),
+                 "context", "context-material", "isolated-chat", "meta-review", "fork", "compare-family",
+                 "inspect-baseline", "recover-status"),
     )
     args = parser.parse_args()
     try:
