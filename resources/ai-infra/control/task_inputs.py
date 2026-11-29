@@ -1,11 +1,12 @@
 """Read sealed upstream deliveries and assemble inputs for the next stage."""
 
 import json
+import os
 from pathlib import Path
 import re
 import sys
 
-from admission import safe_file
+from admission import FORK_REFS, load_baseline_fork, safe_file
 from comparison import environment_note
 from development import checkout, git
 from experiment_ledger import read_ledger_bytes
@@ -49,12 +50,37 @@ def sealed_file(root, row, receipt, name):
     return raw
 
 
+def run_baseline_fork(root, *, required=False):
+    store = root / "control/store"
+    if os.path.lexists(store / "anchor/baseline-fork.json"):
+        return load_baseline_fork(store)[0]
+    require(not required, "fork is missing its frozen baseline manifest")
+    return None
+
+
+def row_for_ref(state, ref, role):
+    row = stage_by_id(state, ref["stage"])
+    require((row["role"], row["status"], row["sha256"]) == (role, "sealed", ref["sha256"]),
+            "workflow row differs from the frozen baseline: " + role)
+    return row
+
+
+def baseline_row(root, state, role, *, fork=None):
+    fork = fork if fork is not None else run_baseline_fork(root, required=bool(state.get("forkedFrom")))
+    actual = "review" if role == "approval" else role
+    if fork is None:
+        return latest_optional(state, actual)
+    ref = fork[FORK_REFS[role]]
+    return row_for_ref(state, ref, actual) if ref is not None else None
+
+
 def candidate_environment_note(root, state, verified_row):
     verification = sealed_receipt(root, verified_row)
     ref = verification["parents"]["baseline"]
-    baseline_row = stage_by_id(state, ref["stage"])
-    require(baseline_row["sha256"] == ref["sha256"], "verification's pinned baseline receipt changed")
-    return environment_note(sealed_receipt(root, baseline_row), verification,
+    if fork := run_baseline_fork(root, required=bool(state.get("forkedFrom"))):
+        require(ref == fork["baseline_ref"], "verification refers to a different frozen baseline")
+    baseline = row_for_ref(state, ref, "baseline")
+    return environment_note(sealed_receipt(root, baseline), verification,
                             right_label="candidate", compare_candidate_base=True)
 
 
@@ -117,7 +143,8 @@ def neutral_source_packet(root, state):
     candidates = set()
     research = "research" if latest_optional(state, "research") else "metrics"
     for role in (research, "research_codebase", "plan", "baseline", "replication"):
-        if row := latest_optional(state, role):
+        row = baseline_row(root, state, role) if role in FORK_REFS else latest_optional(state, role)
+        if row:
             report = sealed_file(root, row, sealed_receipt(root, row), "report.md").decode("utf-8")
             for quoted, token in re.findall(r"[`<]([^`<>\n]+)[`>]|([\w./+@%~:#\\-]+)", report):
                 path = (quoted or token.rstrip(".")).removeprefix("./")
@@ -193,7 +220,7 @@ def prepare_task(root, pilot, state, row, *, lock=None):
     if row.get("pair"):
         if state["phase"] == "design":
             for role_name in ("baseline", "replication"):
-                upstream = latest(state, role_name)
+                upstream = baseline_row(root, state, role_name)
                 inputs[f"neutral/{role_name}-results.json"] = sealed_file(
                     root, upstream, sealed_receipt(root, upstream), "results.json"
                 )

@@ -32,6 +32,7 @@ def preview_text(raw):
 
 
 def stage_context(root, state, row, request, *, material):
+    require(not row.get("imported"), "Stage context belongs to the source Run; inspect sealed artifacts or the source Run")
     visibility = chat_visibility(state, row)
     require(visibility != "awaiting_pair", "Stage context is withheld for this draft")
     stage = row["id"]
@@ -130,6 +131,7 @@ def released_author(root, state, row):
 
 
 def isolated_chat(root, state, row, cursor):
+    require(not row.get("imported"), "Stage context belongs to the source Run; inspect sealed artifacts or the source Run")
     author = released_author(root, state, row)
     from strict_pair import call
 

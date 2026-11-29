@@ -13,21 +13,23 @@ import uuid
 
 BUNDLE = Path(__file__).resolve().parent
 sys.path[:0] = [str(BUNDLE / "control"), str(BUNDLE / "tooling")]
-from pilot import Pilot, encoded, load, now, require
+from pilot import Pilot, encoded, fsync_directory, load, now, replace_unlocked, require, reserve_work_area, stage_id
 from native_driver import activity_ms
-from materials import digest, immutable, install_inputs, physical_subdir
+from materials import checked_name, digest, immutable, install_inputs, physical_subdir
+import admission
 from admission import safe_file
-from comparison import environment_drift, environment_note
+from baseline_snapshot import _validate_sqlite_rollback_db, compare_family, has_pending_replan, verify_source_baseline
+from comparison import ReadBudget, environment_drift, environment_note
 from development import git, commit, checkout
 from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_bytes, record_entry
 from stage_catalog import (
-    BUSINESS_REVIEWS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
+    ALLOWED_DIRECT_IMPORTED_PARENTS, BUSINESS_REVIEWS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
     MODELS, ROLES, has_capability, model_route,
 )
 from stage_context import chat_visibility, isolated_chat, stage_context
 from task_inputs import (
-    blind_slots, candidate_environment_note, facts_for, latest, latest_optional, package, prepare_task,
-    sealed_file, sealed_receipt, stage_by_id,
+    baseline_row, blind_slots, candidate_environment_note, facts_for, latest, latest_optional, package, prepare_task,
+    row_for_ref, run_baseline_fork, sealed_file, sealed_receipt, stage_by_id,
 )
 from workspace_lessons import can_distill_lessons, needs_lesson_review, record_lessons
 
@@ -35,10 +37,15 @@ LEDGER_STAGES = {
     "baseline_analysis": "baseline_analysis", "implementation": "candidate",
     "code_review": "code_review", "candidate_verification": "verification", "assessment": "assessment",
 }
+WORKFLOW_TABLE = "CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
+
+
+def _max_stage_seq(stages):
+    return max((int(match[1]) for row in stages if (match := re.match(r"s([0-9]+)-", row["id"]))), default=0)
 
 
 def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
-    seq = len(state["stages"]) + 1
+    seq = max(len(state["stages"]), _max_stage_seq(state["stages"])) + 1
     provider, model = model_route(state, route or ROLES[role][0])
     if original := follow or repair:
         stage = stage_by_id(state, original)
@@ -108,14 +115,33 @@ def start_research(state, lock):
         enqueue(state, "research")
 
 
-def start_meta_review(state, lock):
+def start_meta_review(state, lock, *, root=None):
     require(can_distill_lessons(state, lock), "this Run is not eligible to distill lessons")
     state["terminalState"] = {key: state[key] for key in ("status", "phase")}
     roles = META_REVIEW_PARENTS
-    if not has_capability(lock, "direct_scout_metrics"):
-        roles = tuple(role for role in roles if role not in ("research_codebase", "research_external"))
-    links = {role: row["id"] for role in roles if (row := latest_optional(state, role))
-             and (role != "candidate_verification" or row.get("deliverySummarySha"))}
+    if lock.get("baseline_fork_sha256"):
+        store = root / "control/store"
+        fork, _ = admission.load_baseline_fork(store, lock["baseline_fork_sha256"])
+        anchor = load(safe_file(store, "anchor/anchor.json"))
+        memo = {}
+        admission.checked_parents(store, {**anchor, "stage": ":meta-review:", "parents": {"metrics": fork["metrics_ref"]}},
+                                  memo=memo, anchor=anchor, fork=fork)
+        refs = {**admission.fork_research_refs(fork, memo),
+                "metrics": fork["metrics_ref"], "baseline_analysis": fork["analysis_ref"]}
+        links = {}
+        for role in roles:
+            native = next((row for row in reversed(state["stages"]) if row["role"] == role and row["status"] == "sealed"
+                           and not row.get("imported") and row["id"] not in fork["imported_stages"]
+                           and (role != "candidate_verification" or row.get("deliverySummarySha"))), None)
+            if native:
+                links[role] = native["id"]
+            elif role in ALLOWED_DIRECT_IMPORTED_PARENTS["meta_review"] and refs.get(role):
+                links[role] = row_for_ref(state, refs[role], role)["id"]
+    else:
+        if not has_capability(lock, "direct_scout_metrics"):
+            roles = tuple(role for role in roles if role not in ("research_codebase", "research_external"))
+        links = {role: row["id"] for role in roles if (row := latest_optional(state, role))
+                 and (role != "candidate_verification" or row.get("deliverySummarySha"))}
     moving(state, "meta_review")
     enqueue(state, "meta_review", links)
 
@@ -206,14 +232,203 @@ def create(root, req):
     return state
 
 
-def author_parents(state, kind):
+def _overlaps(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def _fork_request(req):
+    mandatory = {"id", "workspaceId", "workspace", "terminal", "runId", "sourceRoot"}
+    require(isinstance(req, dict) and mandatory <= req.keys()
+            and req.keys() <= mandatory | {"goal", "designRoute", "opusProvider", "opusModel"},
+            "fork needs Run and workspace identities and cannot override frozen inputs")
+    require(all(isinstance(value, str) and value.strip() for value in req.values()), "fork fields must be nonblank strings")
+    stage_id(req["id"])
+    stage_id(req["runId"])
+    source = Path(req["sourceRoot"])
+    require(not source.is_symlink(), "source Run must be a physical directory")
+    workspace = Path(req["workspace"]).resolve(strict=True)
+    require(workspace.is_dir(), "Orca project workspace is unavailable")
+    normalized = {**req, "workspace": str(workspace), "sourceRoot": str(source.resolve()),
+                  "designRoute": req.get("designRoute", "single"), "opusProvider": req.get("opusProvider", "claude")}
+    require(normalized["designRoute"] in ("single", "dual", "strict"), "unknown design route")
+    require(normalized["opusProvider"] in ("claude", "antigravity"), "unsupported Opus provider")
+    model_route(normalized, "opus")
+    return normalized
+
+
+def _fork_checkpoint(req, snapshot):
+    manifest, source, source_request = (snapshot[key] for key in ("manifest", "state", "request"))
+    require(req["id"] not in (manifest["root_run_dir_id"], source["id"])
+            and req["runId"] not in (manifest["source_run"], source_request["runId"]),
+            "fork requires new Run identities")
+    request = {key: value for key, value in req.items() if key != "sourceRoot"}
+    request.update(template=manifest["template"], goal=req.get("goal", source["goal"]))
+    if manifest["source_execution_target_sha256"] is not None:
+        request["executionTarget"] = source_request["executionTarget"]
+    stages = [{key: row[key] for key in ("id", "provider", "model", "resolvedModel") if key in row}
+              for row in source["stages"] if row["id"] in manifest["imported_stages"]]
+    return {
+        "source_root": req["sourceRoot"], "source_work": str(Path(source_request["workspace"]).resolve()
+                  / ".orca" / "ai-infra" / stage_id(source["id"])),
+        "source_goal_path": "control/source-goal.md" if "baseline_fork_sha256" in snapshot["anchor"]
+                            else "control/store/anchor/goal.md",
+        "fork_manifest": manifest, "criteria": source["criteria"], "request": request, "stages": stages,
+    }
+
+
+def _publish_fork(root, checkpoint, manifest):
+    source = Path(checkpoint["source_root"])
+    request = checkpoint["request"]
+    budget = ReadBudget()
+    imported = {}
+
+    def transfer(name, expected, *, from_name=None):
+        path = root / checked_name(name)
+        read_root = root if os.path.lexists(path) else source
+        require(not read_root.is_symlink() and read_root.is_dir(), "pinned fork source is unavailable")
+        raw = budget.read_file(safe_file(read_root, name if read_root == root else from_name or name))
+        require(digest(raw) == admission.hash_format(expected), "fork snapshot bytes changed: " + name)
+        if read_root != root:
+            parent = root
+            for part in path.relative_to(root).parts[:-1]:
+                parent = physical_subdir(parent, part)
+            immutable(path, raw)
+        return raw
+
+    origin = physical_subdir(root, "origin")
+    immutable(origin / "request.json", encoded(request))
+    immutable(origin / "goal.md", request["goal"].encode())
+    for name, sha in manifest["facts_sha256"].items():
+        transfer("origin/facts/" + name, sha)
+    source_goal = transfer("control/source-goal.md", manifest["source_goal_sha256"],
+                           from_name=checkpoint["source_goal_path"])
+    # Initialization publishes the destination anchor with its own goal and workflow.
+    target = None
+    if manifest["source_execution_target_sha256"] is not None:
+        target_path = "control/store/anchor/execution-target.json"
+        read_root = root if os.path.lexists(root / target_path) else source
+        require(not read_root.is_symlink() and read_root.is_dir(), "pinned SSH target is unavailable")
+        target = budget.read_file(safe_file(read_root, target_path))
+        require(digest(target) == manifest["source_execution_target_sha256"], "frozen SSH target bytes changed")
+    rep = manifest["replication_ref"]["stage"]
+    transfer(f"comparisons/{rep}.md", manifest["comparison_md_sha256"])
+    if manifest["fcfs_comparison_sha256"] is not None:
+        transfer(f"comparisons/{rep}.json", manifest["fcfs_comparison_sha256"])
+    for row in checkpoint["stages"]:
+        stage = admission.identity(row["id"])
+        require(stage not in imported and stage in manifest["imported_stages"],
+                "checkpoint stage differs from imported manifest")
+        sha = manifest["imported_stages"][stage]
+        prefix = "control/store/stages/" + stage + "/"
+        receipt = json.loads(transfer(prefix + "receipt.json", sha))
+        require(receipt["stage"] == stage, "checkpoint stage identity changed")
+        for name, sha in receipt["files"].items():
+            transfer(prefix + "files/" + name, sha)
+        imported[stage] = {
+            **{key: row[key] for key in ("id", "provider", "model", "resolvedModel") if key in row},
+            "role": receipt["kind"], "status": "sealed", "sha256": manifest["imported_stages"][stage], "imported": True,
+            "parents": {alias: ref["stage"] for alias, ref in receipt["parents"].items()},
+            "artifacts": sorted(receipt["files"]),
+        }
+        if stage == rep:
+            imported[stage]["summarySha"] = manifest["comparison_md_sha256"]
+            imported[stage]["artifacts"].append("baseline-comparison.md")
+            if manifest["fcfs_comparison_sha256"]:
+                imported[stage]["fcfsSha"] = manifest["fcfs_comparison_sha256"]
+                imported[stage]["artifacts"].append("fcfs-comparison.json")
+    require(imported.keys() == manifest["imported_stages"].keys(), "checkpoint is missing imported stages")
+    pilot = Pilot(root)
+    pilot.initialize(
+        {"workspace": request["workspace"], "workspaceId": request["workspaceId"], "run": request["runId"],
+         "terminal": request["terminal"], "opusProvider": request["opusProvider"], "template": manifest["template"],
+         **({"opusModel": request["opusModel"]} if "opusModel" in request else {})},
+        origin / "goal.md", origin / "facts", BUNDLE / "roles", ssh_target=target,
+        baseline_fork=admission.encode(manifest), source_goal=source_goal,
+    )
+    return pilot.lock(), list(imported.values())
+
+
+def fork_run(root, req):
+    require(not root.is_symlink(), "fork destination cannot be a symlink")
+    root = root.resolve()
+    req = _fork_request(req)
+    source = Path(req["sourceRoot"])
+    work = Path(req["workspace"]) / ".orca" / "ai-infra" / req["id"]
+    require(not _overlaps(root, work) and not any(_overlaps(destination, source) for destination in (root, work)),
+            "fork destination overlaps the source or its own work area")
+    checkpoint_path = root / "origin/fork-checkpoint.json"
+    request_path = root / "origin/fork-request.json"
+
+    def load_checkpoint():
+        require(load(safe_file(root, "origin/fork-request.json")) == req, "fork request differs from the prepared snapshot")
+        checkpoint = load(safe_file(root, "origin/fork-checkpoint.json"))
+        manifest = admission.validate_baseline_fork(checkpoint["fork_manifest"])
+        require(checkpoint["source_root"] == req["sourceRoot"] and
+                digest(encoded(checkpoint["criteria"])) == manifest["inherited_criteria_sha256"],
+                "fork checkpoint differs from its pinned source or criteria")
+        require(all(checkpoint["request"].get(key) == value for key, value in req.items() if key != "sourceRoot")
+                and checkpoint["request"]["template"] == manifest["template"],
+                "fork checkpoint differs from its normalized request")
+        return checkpoint
+
+    checkpoint = (load_checkpoint() if os.path.lexists(checkpoint_path) else
+                  _fork_checkpoint(req, verify_source_baseline(source)))
+    require(not any(_overlaps(destination, Path(checkpoint["source_work"])) for destination in (root, work)),
+            "fork destination overlaps the source work area")
+    root.mkdir(parents=True, exist_ok=True)
+    dbpath = root / "workflow.sqlite"
+    if os.path.lexists(dbpath):
+        safe_file(root, "workflow.sqlite")
+        if dbpath.stat().st_size:
+            _validate_sqlite_rollback_db(root)
+    with closing(sqlite3.connect(dbpath, timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(WORKFLOW_TABLE)
+        record = db.execute("SELECT body FROM workflow WHERE id=1").fetchone()
+        if os.path.lexists(checkpoint_path):
+            checkpoint = load_checkpoint()
+        else:
+            require(not record and not any(os.path.lexists(root / name) for name in
+                    ("origin/request.json", "control/input-lock.json")), "fork destination already belongs to a Run")
+        manifest = checkpoint["fork_manifest"]
+        sha = digest(admission.encode(manifest))
+        if record:
+            admission.load_baseline_fork(root / "control/store", sha)
+            return shown(root, json.loads(record[0]))
+        reserve_work_area(work, {"root": str(root), "id": req["id"], "runId": req["runId"]},
+                          require_owner_for_existing=True)
+        if not os.path.lexists(checkpoint_path):
+            origin = physical_subdir(root, "origin")
+            if os.path.lexists(request_path):
+                require(load(safe_file(root, "origin/fork-request.json")) == req, "fork request differs")
+            else:
+                replace_unlocked(request_path, encoded(req))
+            replace_unlocked(checkpoint_path, encoded(checkpoint))
+            fsync_directory(origin)
+        lock, imported = _publish_fork(root, checkpoint, manifest)
+        request = checkpoint["request"]
+        state = {key: request[key] for key in ("id", "workspaceId", "workspace", "goal", "designRoute",
+                 "template", "opusProvider", "opusModel") if key in request}
+        state.update(stages=imported, decisions=[], criteria=checkpoint["criteria"], updatedAt=now(),
+                     location=(request.get("executionTarget") or {}).get("destination", "local"),
+                     baselineFamilyKey=manifest["baseline_family_key"],
+                     forkedFrom={"sourceRun": manifest["source_run"], "rootRunId": manifest["root_run_dir_id"],
+                                 "parentRunId": manifest["parent_run_dir_id"]})
+        record_entry(state, dict(ts=state["updatedAt"], stage=state["id"], kind="fork_origin", commit="",
+                                 verdict="imported", summary="Frozen baseline from " + manifest["parent_run_dir_id"],
+                                 evidence="control/store/anchor/baseline-fork.json"))
+        open_g2(root, state, lock)
+        db.execute("INSERT INTO workflow(id,body) VALUES (1,?)", (json.dumps(state, ensure_ascii=False),))
+        return shown(root, state)
+
+
+def author_parents(root, state, kind):
     if kind == "plan":
         metrics = latest(state, "metrics")
         return {**metrics["parents"], "metrics": metrics["id"]}
-    links = parents(
-        state, baseline="baseline", replication="replication", metrics="metrics"
-    )
-    if analysis := latest_optional(state, "baseline_analysis"):
+    fork = run_baseline_fork(root, required=bool(state.get("forkedFrom")))
+    links = {role: baseline_row(root, state, role, fork=fork)["id"] for role in ("baseline", "replication", "metrics")}
+    if analysis := baseline_row(root, state, "baseline_analysis", fork=fork):
         links["baseline_analysis"] = analysis["id"]
     return links
 
@@ -257,7 +472,7 @@ def begin_design(root, state, kind):
             if attested:
                 row["strict"] = attested
     else:
-        enqueue(state, kind, author_parents(state, kind))
+        enqueue(state, kind, author_parents(root, state, kind))
 
 
 def initial_review(state, kind, author):
@@ -281,19 +496,14 @@ def start_code_review(state, author):
     )
 
 
-def start_candidate_verification(state, candidate):
+def start_candidate_verification(root, state, candidate):
+    fork = run_baseline_fork(root, required=bool(state.get("forkedFrom")))
     enqueue(
         state,
         "candidate_verification",
         {
-            **parents(
-                state,
-                baseline="baseline",
-                plan="plan",
-                approval="review",
-                design="design",
-                design_approval="design_review",
-            ),
+            **{role: baseline_row(root, state, role, fork=fork)["id"] for role in ("baseline", "plan", "approval")},
+            **parents(state, design="design", design_approval="design_review"),
             "candidate": candidate,
         },
     )
@@ -384,7 +594,7 @@ def return_review(root, state, lock, author_kind, review, **feedback):
     enqueue(state, "deadlock_triage", links)
 
 
-def revise_design(state, review, **feedback):
+def revise_design(root, state, review, **feedback):
     design = latest(state, "design")
     candidate = review["parents"]["candidate"]
     moving(state, "design")
@@ -392,7 +602,7 @@ def revise_design(state, review, **feedback):
         state,
         "design",
         {
-            **author_parents(state, "design"),
+            **author_parents(root, state, "design"),
             **parents(state, previous_design_review="design_review"),
             "previous_design": design["id"],
             "previous_candidate": candidate,
@@ -405,15 +615,16 @@ def revise_design(state, review, **feedback):
 
 
 def open_g2(root, state, lock):
+    fork = run_baseline_fork(root, required=bool(state.get("forkedFrom")))
     analyzes = has_capability(lock, "baseline_analysis")
     choices = ["develop", "replan_baseline", "supplement", "stop"] if analyzes else ["develop", "supplement", "stop"]
-    gate(state, "G2", choices)
-    analysis = latest_optional(state, "baseline_analysis") if analyzes else None
+    gate(state, "G2", ["develop", "stop"] if fork else choices)
+    analysis = baseline_row(root, state, "baseline_analysis", fork=fork) if analyzes else None
     if analysis:
         hand = json.loads(sealed_file(root, analysis, sealed_receipt(root, analysis), "handoff.json"))
         state["gate"].update(summary=hand["summary"], recommendation=hand["recommendation"],
                              analysisStageId=analysis["id"])
-    offer_criteria_amendment(root, state, lock, -2, analysis, latest_optional(state, "review"))
+    offer_criteria_amendment(root, state, lock, -1 if fork else -2, analysis, baseline_row(root, state, "approval", fork=fork))
 
 
 def open_g3(root, state, lock, review, verdict):
@@ -518,7 +729,7 @@ def finish_phase(root, state, rows, *, lock=None):
         immutable(path, content)
         state.setdefault("publishedPairs", {})[row["pair"]] = digest(content)
         target = state["phase"]
-        links = author_parents(state, target)
+        links = author_parents(root, state, target)
         if arbitrate:
             arbiter = enqueue(state, "design_arbiter", links)
             arbiter.update(pairTarget=target, arbiterPair=row["pair"])
@@ -531,7 +742,7 @@ def finish_phase(root, state, rows, *, lock=None):
                 "arbiter must use a session distinct from both drafts")
         target = row["pairTarget"]
         moving(state, target)
-        enqueue(state, target, {**author_parents(state, target),
+        enqueue(state, target, {**author_parents(root, state, target),
                                 **{s["role"]: s["id"] for s in drafts}, "arbiter": row["id"]})
     elif kind == "facts":
         gate(state, "facts", ["confirm", "clarify", "stop"])
@@ -679,7 +890,7 @@ def finish_phase(root, state, rows, *, lock=None):
         moving(state, "candidate_checks")
         start_code_review(state, row)
         if not lock.get("execution_target_sha256"):
-            start_candidate_verification(state, row["id"])
+            start_candidate_verification(root, state, row["id"])
     elif kind in ("candidate_verification", "code_review"):
         candidate = row["parents"]["candidate"]
         review = candidate_receipt(state, "code_review", candidate)
@@ -692,7 +903,7 @@ def finish_phase(root, state, rows, *, lock=None):
         if receipt(review)["decision"]["verdict"] == "changes_requested":
             return_review(root, state, lock, "implementation", review, **verification_feedback(state, review))
         elif not verified:
-            start_candidate_verification(state, candidate)
+            start_candidate_verification(root, state, candidate)
         elif not clean_delivery(root, state, lock, review, verified):
             moving(state, "assessment")
             enqueue(
@@ -803,11 +1014,11 @@ def decide(root, state, req):
             git(repo, "rev-parse", "--is-inside-work-tree").strip() == b"true",
             "implementation requires a Git checkout",
         )
-        pinned = (
-            load(root / "origin/facts/provenance.json")["commit"]
-            if state["template"] == "fcfs"
-            else None
-        )
+        pinned = None
+        if state["template"] == "fcfs":
+            provenance = safe_file(root, "origin/facts/provenance.json").read_bytes()
+            require(digest(provenance) == Pilot(root).lock()["facts"]["provenance.json"], "FCFS provenance changed")
+            pinned = json.loads(provenance)["commit"]
         supplied = req.get("commit") or pinned or "HEAD"
         require(
             supplied == "HEAD" or re.fullmatch(r"[0-9a-fA-F]{7,64}", supplied),
@@ -852,7 +1063,7 @@ def decide(root, state, req):
         kind = "plan" if choice == "approve" else "design"
         begin_design(root, state, kind)
     elif g["id"] == "G2" and choice == "replan_baseline":
-        links = {**author_parents(state, "plan"), **parents(
+        links = {**author_parents(root, state, "plan"), **parents(
             state, previous_plan="plan", previous_review="review", baseline="baseline", replication="replication"
         )}
         if analysis := latest_optional(state, "baseline_analysis"):
@@ -889,7 +1100,7 @@ def decide(root, state, req):
             review = stage_by_id(state, review_id)
             feedback = {"triage": g["triageStageId"]} if "triageStageId" in g else {}
             if choice == "revise_design":
-                revise_design(state, review, **feedback)
+                revise_design(root, state, review, **feedback)
             else:
                 if kind == "implementation":
                     feedback.update(verification_feedback(state, review))
@@ -899,7 +1110,7 @@ def decide(root, state, req):
         assessment = candidate_receipt(state, "assessment", review["parents"]["candidate"])
         feedback = {"assessment": assessment["id"]} if assessment else {}
         if choice in ("revise_design", "amend_criteria"):
-            revise_design(state, review, **feedback)
+            revise_design(root, state, review, **feedback)
         elif choice == "revise":
             revise(state, "implementation", review, **verification_feedback(state, review), **feedback)
     immutable(receipt_path, encoded(d))
@@ -1103,6 +1314,10 @@ def shown(root, state):
             if k in row
         }
         visibility = chat_visibility(state, row)
+        if row.get("imported"):
+            public["imported"] = True
+            public.pop("dispatchId", None)
+            public.pop("session", None)
         if visibility:
             public["chatVisibility"] = visibility
             if visibility == "awaiting_pair":
@@ -1121,6 +1336,20 @@ def shown(root, state):
     lock = Pilot(root).lock() if needs_lesson_review(state) else None
     visible["canDistillLessons"] = can_distill_lessons(state, lock)
     visible["hasExperimentLedger"] = bool(state.get("ledgerSha"))
+    visible["hasVariantComparison"] = latest_optional(state, "candidate_verification") is not None
+    rep = latest_optional(state, "replication")
+    plan = latest_optional(state, "plan")
+    observed = bool(rep and rep.get("summarySha") and rep.get("sha256") and plan and state.get("criteria"))
+    request = load(safe_file(root, "origin/request.json")) if observed else {}
+    target = request.get("executionTarget")
+    visible["canForkBaseline"] = (observed and (target is None or bool(target.get("source_root")))
+        and rep["parents"].get("plan") == plan["id"] and not has_pending_replan(
+            state, {"stage": rep["id"], "sha256": rep["sha256"]}, plan["id"]))
+    if state.get("baselineFamilyKey"):
+        visible["baselineFamilyKey"] = state["baselineFamilyKey"]
+        visible["forkedFrom"] = state["forkedFrom"]
+    elif visible["canForkBaseline"] and (baseline := latest_optional(state, "baseline")):
+        visible["baselineFamilyKey"] = admission.baseline_family_key(request["runId"], baseline, rep)
     return visible
 
 
@@ -1128,6 +1357,8 @@ def artifact(root, state, req):
     name = req["name"]
     if req["stageId"] == "__run__" and name == "experiments.tsv":
         return {"text": read_ledger_bytes(state, max_bytes=4 * 1024 * 1024).decode("utf-8")}
+    if req["stageId"] == "__run__" and name == "variant-comparison.md":
+        return {"text": compare_family(root, [], single=True)["text"]}
     row = stage_by_id(state, req["stageId"])
     allowed = next(r for r in shown(root, state)["stages"] if r["id"] == row["id"])[
         "artifacts"
@@ -1160,6 +1391,15 @@ def artifact(root, state, req):
 
 
 def operate(root, action, req):
+    root = Path(root)
+    require(not root.is_symlink(), "run folder cannot be a symlink")
+    root = root.resolve()
+    if action == "fork":
+        return fork_run(root, req)
+    if action == "compare-family":
+        return compare_family(root, req["roots"])
+    if action == "artifact" and req["stageId"] == "__run__" and req["name"] == "variant-comparison.md":
+        return artifact(root, None, req)
     if action == "create":
         req = normalize_create_request(req)
         root.mkdir(parents=True, exist_ok=True)
@@ -1171,14 +1411,13 @@ def operate(root, action, req):
     uri = dbpath.resolve().as_uri() + "?mode=ro" if readonly else str(dbpath)
     with closing(sqlite3.connect(uri, timeout=15, uri=readonly)) as db, db:
         if action == "create":
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)"
-            )
+            db.execute(WORKFLOW_TABLE)
         if not readonly:
             db.execute("BEGIN IMMEDIATE")
         record = db.execute("SELECT body FROM workflow WHERE id=1").fetchone()
         state = json.loads(record[0]) if record else None
         if action == "create":
+            require(not os.path.lexists(root / "origin/fork-checkpoint.json"), "run folder belongs to a baseline fork")
             if state:
                 require(
                     load(root / "origin/request.json") == req,
@@ -1201,7 +1440,7 @@ def operate(root, action, req):
             if action == "decide":
                 decide(root, state, req)
             elif action == "meta-review":
-                start_meta_review(state, Pilot(root).lock())
+                start_meta_review(state, Pilot(root).lock(), root=root)
             elif action == "pause":
                 pause(state)
             elif action == "resume":
@@ -1239,11 +1478,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "action",
         choices=("create", "status", "advance", "collect", "pause", "resume", "decide", "artifact",
-                 "context", "context-material", "isolated-chat", "meta-review"),
+                 "context", "context-material", "isolated-chat", "meta-review", "fork", "compare-family"),
     )
     args = parser.parse_args()
     try:
-        response = operate(args.root.resolve(), args.action, json.load(sys.stdin))
+        response = operate(args.root, args.action, json.load(sys.stdin))
     except (
         ValueError,
         KeyError,

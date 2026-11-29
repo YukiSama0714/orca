@@ -1,10 +1,13 @@
 """One checked entry point for the local Orca baseline workflow."""
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
+import tempfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 BUNDLE = Path(__file__).resolve().parent.parent
@@ -18,7 +21,7 @@ import development
 from comparison import IDENTITY_FIELDS
 from stage_catalog import (
     ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, ENGINE_GUIDE, ENGINE_GUIDE_STAGES,
-    FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, PROFILE_FILES, ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS,
+    FOLLOW_PREDECESSORS, FORK_CAPABILITY, MEASUREMENT_KINDS, POST_G2_KINDS, PROFILE_FILES, ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS,
     STAGE_REFERENCES, has_capability, profile_claim_names, remote_kind, stage_parent_bounds,
 )
 from stage_prompts import render_stage_prompt
@@ -74,6 +77,47 @@ def identity_of(source):
     return {k: source[k] for k in ('run', 'task', 'dispatch')}
 
 
+def fsync_directory(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError):
+        pass
+
+
+def reserve_work_area(work, owner, *, require_owner_for_existing=False):
+    require(not any(p.is_symlink() for p in (work.parent.parent, work.parent, work)),
+            "workspace run directory cannot be a symlink")
+    work.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = work.parent / ".work-locks.sqlite"
+    require(not lock.is_symlink(), "workspace reservation database cannot be a symlink")
+    with closing(sqlite3.connect(lock, timeout=15)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        require(not work.is_symlink() and (not os.path.lexists(work) or work.is_dir()),
+                "workspace work area must be a physical directory")
+        if not os.path.lexists(work):
+            with tempfile.TemporaryDirectory(dir=work.parent, prefix=f".{work.name}.init.") as tmp:
+                staged = Path(tmp) / work.name
+                staged.mkdir(mode=0o700)
+                with (staged / ".run-owner.json").open("wb") as file:
+                    file.write(admission.encode(owner))
+                    file.flush()
+                    os.fsync(file.fileno())
+                fsync_directory(staged)
+                require(not os.path.lexists(work), "destination workspace work area already exists")
+                os.rename(staged, work)
+                fsync_directory(work.parent)
+        elif os.path.lexists(work / ".run-owner.json"):
+            require(load(admission.safe_file(work, ".run-owner.json")) == owner,
+                    "destination workspace work area belongs to another Run")
+        else:
+            require(not require_owner_for_existing,
+                    "destination workspace work area already exists without matching fork ownership")
+
+
 class Pilot:
     def __init__(self, root, native=None, bundle=BUNDLE):
         self.root = Path(root).resolve()
@@ -86,7 +130,8 @@ class Pilot:
         self.bundle = Path(bundle)
         self.native = native
 
-    def initialize(self, meta, goal, facts, roles, reuse_request=None, ssh_target=None):
+    def initialize(self, meta, goal, facts, roles, reuse_request=None, ssh_target=None, *,
+                   baseline_fork=None, source_goal=None):
         require(stage_id(meta['run']) and meta['terminal'], 'missing Run or coordinator terminal')
         require(Path(meta['workspace']).is_dir(), 'Orca project workspace is unavailable')
         fact_files = tree_files(facts)
@@ -95,9 +140,23 @@ class Pilot:
         target = None
         if ssh_target is not None:
             from ssh_target import validate_target
-            target = encoded(validate_target(ssh_target))
+            if isinstance(ssh_target, bytes) and baseline_fork is not None:
+                validate_target(json.loads(ssh_target))
+                target = ssh_target
+            else:
+                target = encoded(validate_target(ssh_target))
         request = dict(meta=meta, goal_sha256=digest(goal_bytes), facts={k:digest(v) for k,v in fact_files.items()},
                        reuse_request=reuse_request, execution_target_sha256=digest(target) if target is not None else None)
+        if baseline_fork is not None:
+            parsed = admission.validate_baseline_fork(json.loads(baseline_fork))
+            require(request["facts"] == parsed["facts_sha256"], "fork facts differ from frozen baseline")
+            require(request["execution_target_sha256"] == parsed["source_execution_target_sha256"],
+                    "SSH target differs from frozen baseline")
+            require(source_goal is not None and digest(source_goal) == parsed["source_goal_sha256"],
+                    "fork source goal differs from frozen baseline")
+            request.update(baseline_fork_sha256=digest(baseline_fork), source_goal_sha256=digest(source_goal))
+        else:
+            require(source_goal is None, "source goal requires a baseline fork")
         lock_path = self.control/'input-lock.json'
         resume = lock_path.exists() or lock_path.is_symlink()
         initialized = self.control/'initialized.json'
@@ -115,7 +174,7 @@ class Pilot:
             raw = None
             if path.exists() or path.is_symlink():
                 raw = admission.safe_file(self.root, name).read_bytes()
-            elif (self.bundle / source).exists() or (self.bundle / source).is_symlink():
+            elif source is not None and ((self.bundle / source).exists() or (self.bundle / source).is_symlink()):
                 raw = bundle_file(source)
             require(raw is not None and digest(raw) == expected,
                     'cannot resume interrupted initialization: frozen artifact does not match input-lock.json')
@@ -131,6 +190,12 @@ class Pilot:
             require(lock.get('workflow_version') == '1.9',
                     'use the original pilot for this older Run or initialize a new Run')
             require(all(lock.get(k) == v for k, v in request.items()), 'initialization request differs from input-lock.json')
+            require(("baseline_fork_sha256" in lock) == (baseline_fork is not None)
+                    and ("source_goal_sha256" in lock) == (source_goal is not None),
+                    "initialization fork fields differ from input-lock.json")
+            if baseline_fork is not None:
+                frozen_file("control/store/anchor/baseline-fork.json", None, lock["baseline_fork_sha256"])
+                frozen_file("control/source-goal.md", None, lock["source_goal_sha256"])
             if initialized.exists() or initialized.is_symlink():
                 require(load(admission.safe_file(self.root, 'control/initialized.json'))['input_lock_sha256'] == digest(lock_bytes),
                         'run input lock changed')
@@ -152,13 +217,16 @@ class Pilot:
                         references={k:digest(v) for k,v in references.items()})
             if target is None:
                 lock.pop('execution_target_sha256')
+            if baseline_fork is not None:
+                lock["capabilities"] = sorted((*CAPABILITIES, FORK_CAPABILITY))
             lock_bytes = encoded(lock)
 
         require(bool(workflow.strip()), 'AGENTS.md is empty')
+        reserve_work_area(self.work, {"root": str(self.root), "id": self.work.name, "runId": meta["run"]},
+                          require_owner_for_existing=baseline_fork is not None)
         physical_subdir(self.root, 'control')
         store = physical_subdir(self.control, 'store')
         require(not (store/'anchor').is_symlink(), 'store anchor cannot be a symlink')
-        self.work.mkdir(parents=True, exist_ok=True)
         install_inputs(self.work/'facts', fact_files)
         install_control = immutable if resume else replace_unlocked
         role_path = physical_subdir(self.control, 'roles')
@@ -172,7 +240,10 @@ class Pilot:
         immutable(frozen_goal, goal_bytes)
         for name,content in helpers.items():
             install_control(self.control/checked_name(name),content)
-        anchor = admission.init(store, meta['run'], frozen_goal, workflow, target, restore_missing=resume)
+        if source_goal is not None:
+            install_control(self.control / "source-goal.md", source_goal)
+        anchor = admission.init(store, meta['run'], frozen_goal, workflow, target, restore_missing=resume,
+                                baseline_fork=baseline_fork)
         immutable(lock_path, lock_bytes)
         immutable(self.control/'run-meta.json', encoded(meta))
         log_once(self.control/'initialized.json', dict(anchor, input_lock_sha256=digest(lock_bytes)))
@@ -184,6 +255,12 @@ class Pilot:
         require(data.get('workflow_version')=='1.9','use the original pilot for this older Run or initialize a new Run')
         require(load(self.control/'initialized.json')['input_lock_sha256']==digest(raw),'run input lock changed')
         require(data['meta']==load(self.control/'run-meta.json'),'run metadata changed')
+        require(("baseline_fork_sha256" in data) == os.path.lexists(self.store / "anchor/baseline-fork.json")
+                == ("source_goal_sha256" in data) == has_capability(data, FORK_CAPABILITY),
+                "baseline fork differs from input lock")
+        if "baseline_fork_sha256" in data:
+            fork, _ = admission.load_baseline_fork(self.store, data["baseline_fork_sha256"])
+            require(data["source_goal_sha256"] == fork["source_goal_sha256"], "frozen source goal differs from input lock")
         confirmation = self.control/'fact-confirmation.json'
         if data['meta'].get('factsConversation') and confirmation.exists():
             ref = load(confirmation)
@@ -216,6 +293,10 @@ class Pilot:
         require(digest(workflow)==data['workflow_sha256'],'frozen workflow rules changed')
         require(digest(role_bytes)==data['roles'][role] and digest(goal)==data['goal_sha256'],'frozen role or goal changed')
         inputs = {'role.md':role_bytes,'goal.md':goal,**{'facts/'+k:v for k,v in facts.items()}}
+        if data.get("source_goal_sha256") and data["source_goal_sha256"] != data["goal_sha256"]:
+            source = admission.safe_file(self.root, "control/source-goal.md").read_bytes()
+            require(digest(source) == data["source_goal_sha256"], "frozen source goal changed")
+            inputs["source-goal.md"] = source
         if not has_capability(data, 'single_workflow_copy'):
             inputs['workflow.md'] = workflow
         if has_capability(data, 'reference_guides'):
@@ -235,7 +316,10 @@ class Pilot:
         return raw
 
     def inputs(self, data, spec, extra):
+        require(spec.get("baseline_fork_sha256") == data.get("baseline_fork_sha256"), "assignment baseline fork changed")
         mounted=self.initial_inputs(data,spec['kind'])
+        if data.get("baseline_fork_sha256"):
+            require(not mounted.keys() & extra.keys(), "extra inputs shadow frozen inputs")
         guides = has_capability(data, 'reference_guides')
         if guides or has_capability(data, 'inference_engine_guardrails'):
             require(not any(name.startswith('references/') for name in extra), 'reference guides must come from the input lock')
@@ -243,12 +327,14 @@ class Pilot:
         if guides and spec['kind'] in ('plan', 'design') and 'arbiter' in spec['parents']:
             mounted['references/arbiter-graft-guide.md'] = self.reference_guide(data, 'arbiter-graft-guide.md')
         for alias,ref in spec['parents'].items():
+            parent='stages/'+stage_id(ref['stage'])+'/'
+            receipt_raw = admission.safe_file(self.store, parent+'receipt.json').read_bytes()
+            require(digest(receipt_raw) == ref['sha256'], "parent receipt changed during projection")
             if spec['kind']=='replication' and alias=='baseline':
                 mounted['baseline-reference.json']=encoded(ref)
                 continue
-            parent=self.store/'stages'/ref['stage']
-            for filename,expected in load(parent/'receipt.json')['files'].items():
-                content=admission.safe_file(parent/'files',filename).read_bytes()
+            for filename,expected in json.loads(receipt_raw)['files'].items():
+                content=admission.safe_file(self.store,parent+'files/'+filename).read_bytes()
                 require(digest(content)==expected,'parent changed during projection: '+filename)
                 mounted[alias+'/'+filename]=content
         return mounted
@@ -257,6 +343,12 @@ class Pilot:
               route=None, blind_proposals=None, source_base=None, lock=None):
         stage_id(stage)
         data=self.lock() if lock is None else lock
+        fork = None
+        if data.get("baseline_fork_sha256"):
+            fork, fork_sha = admission.load_baseline_fork(self.store, data["baseline_fork_sha256"])
+            require(kind in POST_G2_KINDS, "role cannot be dispatched on a frozen baseline")
+            require(not any(s in fork["imported_stages"] for s in (stage, follow, repair)),
+                    "cannot dispatch, follow or repair an imported stage")
         profile,role,_,extra_files=ROLES[kind]
         requires, allowed = stage_parent_bounds(kind, parents, data, follow=follow, repair=repair,
                                                blind_proposals=blind_proposals)
@@ -265,11 +357,14 @@ class Pilot:
             profile='astra'
         require(set(requires)<=set(parents)<=allowed,'missing or unapproved upstream input')
         for parent in parents.values():stage_id(parent)
-        refs={a:{'stage':p,'sha256':digest((self.store/'stages'/p/'receipt.json').read_bytes())} for a,p in parents.items()}
+        refs={a:{'stage':p,'sha256':digest(admission.safe_file(self.store, 'stages/'+p+'/receipt.json').read_bytes())}
+              for a,p in parents.items()}
         spec=dict(workflow_version=data['workflow_version'],workflow_sha256=data['workflow_sha256'],
                   stage=stage,run=data['meta']['run'],kind=kind,parents=refs,requires=requires,
                   goal_sha256=data['goal_sha256'],role_sha256=data['roles'][role],
                   files=['report.md','handoff.json',*extra_files],evidence_required=required_ids(kind))
+        if fork is not None:
+            spec["baseline_fork_sha256"] = fork_sha
         if kind in BUSINESS_REVIEWS and has_capability(data, 'review_proof_basis'):
             spec['review_proof_basis'] = True
         if kind=='design_arbiter':
@@ -418,7 +513,8 @@ class Pilot:
             prompt = render_stage_prompt(job, spec, data, repair=repair, remote=remote, fix=fix)
             immutable(prompt_path, prompt.encode())
         dispatch_lineage.check(self.store,spec,reserve=True)
-        return self.transport().dispatch(stage,route or profile,prompt_path,list(dict.fromkeys(parents.values())),follow)
+        native_deps = [s for s in dict.fromkeys(parents.values()) if fork is None or s not in fork["imported_stages"]]
+        return self.transport().dispatch(stage,route or profile,prompt_path,native_deps,follow)
 
     def reject(self, spec, job, done, error):
         from remote_experiment import RemoteFormalFailure
@@ -614,12 +710,36 @@ class Pilot:
 
     def settle(self, stage, *, lock=None):
         data=self.lock() if lock is None else lock
-        spec=load(self.spec_file(stage))
+        if data.get("baseline_fork_sha256"):
+            fork, _ = admission.load_baseline_fork(self.store, data["baseline_fork_sha256"])
+            require(stage not in fork["imported_stages"], "cannot settle an imported stage")
+        spec_path = self.spec_file(stage)
+        assignment = admission.safe_file(self.control, "specs/" + spec_path.name).read_bytes()
+        spec = json.loads(assignment)
         job=self.work/'jobs'/stage
         frozen=self.store/'stages'/stage
-        if frozen.is_dir():
+        require(not frozen.is_symlink() and not frozen.parent.is_symlink(), "sealed stage cannot be a symlink")
+        admitted = self.control/'admitted'/(stage+'.json')
+        require(spec.get("baseline_fork_sha256") == data.get("baseline_fork_sha256"), "assignment baseline fork changed")
+        require(spec["stage"] == stage and spec["run"] == data["meta"]["run"]
+                and spec["goal_sha256"] == data["goal_sha256"], "assignment identity changed")
+        require(spec.get('workflow_version')==data['workflow_version'] and spec.get('workflow_sha256')==data['workflow_sha256'],
+                'assignment does not match the frozen workflow rules')
+        require(spec.get('execution_target_sha256')==data.get('execution_target_sha256'),'assignment SSH target changed')
+        require(admission.safe_file(self.work, "jobs/" + stage + "/assignment.json").read_bytes() == assignment,
+                "worker assignment changed after dispatch")
+        mounts_raw = admission.safe_file(self.control, "mounts/" + stage + ".json").read_bytes()
+        mounts = json.loads(mounts_raw)
+        if data.get("baseline_fork_sha256"):
+            preflight = load(admission.safe_file(self.control, "preflight/" + stage + ".json"))
+            require(digest(mounts_raw) == preflight["mounts_sha256"] and digest(assignment) == mounts["spec_sha256"]
+                    and preflight["stage"] == mounts["stage"] == stage, "assignment or frozen mount proof changed")
+        if frozen.is_dir() and os.path.lexists(admitted):
             body=admission.safe_file(frozen,'receipt.json').read_bytes()
             sha=digest(body)
+            admission_record = load(admission.safe_file(self.control, "admitted/" + admitted.name))
+            require((admission_record["stage"], admission_record["sha256"]) == (stage, sha), "admitted receipt changed")
+            admission.anchor_for(self.store, spec)
             packages=admission.checked_parents(self.store,{**spec,'stage':':resume:','parents':{'sealed':{'stage':stage,'sha256':sha}}})
             require(packages['sealed']['parents']==spec['parents'] and packages['sealed']['kind']==spec['kind'],'sealed task differs from its assignment')
             if spec['kind']=='plan':
@@ -627,16 +747,13 @@ class Pilot:
                 plan_head.advance(self.store,{'stage':stage,'sha256':sha},previous)
             log_once(self.control/'admitted'/(stage+'.json'),{'stage':stage,'sha256':sha})
             return {'stage':stage,'sha256':sha,'path':str(frozen),'status':'already_frozen'}
-        require(spec.get('workflow_version')==data['workflow_version'] and spec.get('workflow_sha256')==data['workflow_sha256'],
-                'assignment does not match the frozen workflow rules')
-        expected=load(self.control/'mounts'/(stage+'.json'))['files']
+        expected=mounts['files']
         actual={k:digest(v) for k,v in tree_files(job/'inputs').items()}
         require(actual==expected,'frozen material changed in the worker directory')
         require(digest(admission.safe_file(job, 'AGENTS.md').read_bytes()) == data['workflow_sha256'],
                 'worker workflow rules changed after dispatch')
         if 'workflow.md' in expected:
             require(expected['workflow.md'] == data['workflow_sha256'], 'legacy worker workflow rules changed')
-        require(spec.get('execution_target_sha256')==data.get('execution_target_sha256'),'assignment SSH target changed')
         remote = spec.get('execution_target_sha256') and remote_kind(spec['kind'], spec.get('design_smoke'))
         if remote:
             target=admission.safe_file(job/'inputs','execution-target.json').read_bytes()
