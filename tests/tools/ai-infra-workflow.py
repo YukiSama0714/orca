@@ -346,6 +346,29 @@ else:
             name: (route["provider"], route["model"]) for name, route in routes.items()
         })
 
+    def test_opus_provider_routes_and_swarm_flag(self):
+        self.assertEqual(stage_catalog.model_route({}, "opus"), ("claude", "claude-opus-5-5"))
+        self.assertEqual(stage_catalog.model_route({"opusProvider": "claude", "opusModel": "opus"}, "opus"),
+                         ("claude", "opus"))
+        self.assertEqual(stage_catalog.model_route({"opusProvider": "antigravity"}, "opus"),
+                         ("antigravity", "claude-opus-5-5"))
+        self.assertEqual(stage_catalog.model_route({"opusProvider": "antigravity_swarm"}, "opus"),
+                         ("antigravity", "gemini-4-neon"))
+        self.assertEqual(stage_catalog.model_route({"opusProvider": "antigravity_gemini"}, "opus"),
+                         ("antigravity", "gemini-4-neon"))
+        self.assertEqual(stage_catalog.model_route({"opusProvider": "codex"}, "opus"),
+                         ("codex", "gpt-6.2-astra"))
+        self.assertTrue(stage_catalog.design_swarm_enabled({"opusProvider": "antigravity_swarm"}))
+        for provider in ("claude", "antigravity", "antigravity_gemini", "codex"):
+            self.assertFalse(stage_catalog.design_swarm_enabled({"opusProvider": provider}))
+        for bad in (
+            {"opusProvider": "antigravity_swarm", "opusModel": "opus"},
+            {"opusProvider": "codex", "opusModel": "claude-opus-5-5"},
+            {"opusProvider": "unknown"},
+        ):
+            with self.assertRaises(ValueError):
+                stage_catalog.model_route(bad, "opus")
+
 
 class Recorder:
     def __init__(self):
@@ -357,6 +380,7 @@ class Recorder:
             self.dispatched[stage] = {
                 "taskId": "task_" + stage,
                 "dispatchId": "dispatch_" + stage,
+                "route": route,
                 "session": self.dispatched[follow]["session"]
                 if follow
                 else "session_" + stage,
@@ -3636,6 +3660,111 @@ os._exit(0)
         self.assertEqual(remote_checks, ["design", "design", "design_review"])
         self.assertEqual((self.workspace / "item.py").read_text(), "uncommitted edit on the SSH source")
         self.assertEqual(self.run["phase"], "implementation")
+
+    def test_antigravity_swarm_design_lifecycle_and_fork(self):
+        self.initialize(opusProvider="antigravity_swarm", opusModel="gemini-4-neon", designRoute="dual", skipFacts=True)
+        lock = self.pilot.lock()
+        self.assertIn(stage_catalog.SWARM_DESIGN_CAPABILITY, lock["capabilities"])
+        self.assertIn(stage_catalog.SWARM_DESIGN_GUIDE, lock["references"])
+        self.seal("research_codebase")
+        self.seal("research_external")
+        self.seal("metrics")
+        self.decide("approve", criteria="Measure TTFT with p99 <= 50ms.")
+        gemini_draft = self.start("gemini_draft")
+        opus_draft = self.start("opus_draft")
+        self.assertEqual(self.native.dispatched[gemini_draft["id"]]["route"], "gemini")
+        self.assertEqual(self.native.dispatched[opus_draft["id"]]["route"], "opus")
+        self.assertEqual((opus_draft["provider"], opus_draft["model"]), ("antigravity", "gemini-4-neon"))
+        self.assertTrue(opus_draft.get("designSwarm"))
+        self.assertNotIn("designSwarm", gemini_draft)
+        self.assertTrue(self.assignment(opus_draft).get("design_swarm"))
+        self.assertNotIn("design_swarm", self.assignment(gemini_draft))
+        # Blind-draft neutral inputs must remain symmetric across both authors.
+        self.assertFalse((self.job(opus_draft) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).exists())
+        opus_prompt = (self.pilot.control / "specs" / (opus_draft["id"] + ".txt")).read_text()
+        self.assertIn("/swarm", opus_prompt)
+        self.assertIn("swarm kill", opus_prompt)
+        self.native.finish(self.pilot, gemini_draft)
+        self.native.finish(self.pilot, opus_draft)
+        self.advance()
+        self.seal("design_arbiter")
+        plan = self.start("plan")
+        self.assertEqual(self.native.dispatched[plan["id"]]["route"], "opus")
+        self.assertTrue(plan.get("designSwarm"))
+        self.assertTrue(self.assignment(plan).get("design_swarm"))
+        self.assertTrue((self.job(plan) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).is_file())
+        self.assertIn(stage_catalog.SWARM_DESIGN_GUIDE,
+                      (self.pilot.control / "specs" / (plan["id"] + ".txt")).read_text())
+        # Swarm design stages allow 1200s before flagging waiting_worker_receipt as stalled.
+        with patch.object(engine, "now", return_value="2026-11-27T01:15:00+00:00"):
+            old = 1795741200000  # 2026-11-27 01:00 UTC (900s before now)
+            self.native.completed[plan["id"]] = {
+                "state": "pending", "lastActivityAt": old,
+                "wait": {"kind": "waiting_worker_receipt", "endedAt": old},
+            }
+            self.advance()
+            self.assertNotIn("stalled", self.stage("plan")["wait"])
+        with patch.object(engine, "now", return_value="2026-11-27T01:20:00+00:00"):
+            self.advance()
+            self.assertTrue(self.stage("plan")["wait"].get("stalled"))
+        # Technical repair drops swarm mode and omits the swarm guide.
+        self.native.finish(self.pilot, plan)
+        (self.job(plan) / "out/bench.py").unlink()
+        self.advance()
+        repair = self.start("plan")
+        self.assertNotEqual(repair["id"], plan["id"])
+        self.assertNotIn("designSwarm", repair)
+        self.assertNotIn("design_swarm", self.assignment(repair))
+        self.assertFalse((self.job(repair) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).exists())
+
+    def test_codex_and_non_swarm_runs_preserve_baseline_lock_and_routes(self):
+        self.initialize(opusProvider="codex", opusModel="gpt-6.2-astra", skipFacts=True)
+        lock = self.pilot.lock()
+        self.assertNotIn(stage_catalog.SWARM_DESIGN_CAPABILITY, lock["capabilities"])
+        self.assertNotIn(stage_catalog.SWARM_DESIGN_GUIDE, lock["references"])
+        self.seal("research_codebase")
+        self.seal("research_external")
+        metrics = self.start("metrics")
+        self.assertEqual(self.native.dispatched[metrics["id"]]["route"], "astra")
+        self.seal("metrics")
+        self.decide("approve", criteria="Measure latency.")
+        plan = self.start("plan")
+        self.assertEqual(self.native.dispatched[plan["id"]]["route"], "opus")
+        self.assertEqual((plan["provider"], plan["model"]), ("codex", "gpt-6.2-astra"))
+        self.assertNotIn("designSwarm", plan)
+        self.assertNotIn("design_swarm", self.assignment(plan))
+        self.seal("plan")
+        self.seal("review")
+        self.seal("baseline")
+        self.seal("replication")
+        self.seal("baseline_analysis")
+        # Forking a non-swarm baseline into Antigravity Swarm enables swarm for post-G2 design.
+        fork_root = self.root.parent / "fork-swarm"
+        forked = engine.operate(fork_root, "fork", {
+            "id": "infra-fork-swarm", "workspaceId": "folder-x", "workspace": str(self.workspace),
+            "runId": "run_fork_swarm", "terminal": "terminal_fork",
+            "sourceRoot": str(self.root), "designRoute": "single",
+            "opusProvider": "antigravity_swarm", "opusModel": "gemini-4-neon",
+        })
+        fork_pilot = Pilot(fork_root)
+        fork_lock = fork_pilot.lock()
+        self.assertIn(stage_catalog.FORK_CAPABILITY, fork_lock["capabilities"])
+        self.assertIn(stage_catalog.SWARM_DESIGN_CAPABILITY, fork_lock["capabilities"])
+        self.assertIn(stage_catalog.SWARM_DESIGN_GUIDE, fork_lock["references"])
+        imported_plan = next(row for row in forked["stages"] if row["role"] == "plan")
+        self.assertNotIn("designSwarm", imported_plan)
+        gate = forked["gate"]
+        forked = engine.operate(fork_root, "decide", {
+            "gate": gate["id"], "token": gate["token"], "decision": "develop",
+            "repository": str(self.workspace),
+        })
+        forked = engine.operate(fork_root, "advance", {})
+        design = next(row for row in forked["stages"] if row["role"] == "design")
+        self.assertEqual((design["provider"], design["model"]), ("antigravity", "gemini-4-neon"))
+        self.assertTrue(design.get("designSwarm"))
+        self.assertTrue(engine.load(fork_pilot.spec_file(design["id"])).get("design_swarm"))
+        self.assertTrue((fork_pilot.work / "jobs" / design["id"] / "inputs/references"
+                         / stage_catalog.SWARM_DESIGN_GUIDE).is_file())
 
 
 class ProposalRoute(unittest.TestCase):

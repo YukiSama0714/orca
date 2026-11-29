@@ -363,6 +363,111 @@ class StrictBoundary(unittest.TestCase):
                     task(original, proof)
                 self.assertEqual(len(calls), 3)
 
+    @unittest.skipIf(os.name != "posix", "POSIX SSH endpoint")
+    def test_strict_pair_routes_antigravity_swarm_and_codex_opus_providers(self):
+        for opus_provider, expected_agent, expected_model in (
+            ("antigravity_swarm", "antigravity", "gemini-4-neon"),
+            ("codex", "codex", "gpt-6.2-astra"),
+        ):
+            with self.subTest(opus_provider=opus_provider), TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                control = root / "control"
+                workflow = b"Workflow rules.\n"
+                save(root / "origin/request.json", {"id": "infra-s", "workspace": str(root)})
+                save(control / "run-meta.json", {"opusProvider": opus_provider, "opusModel": expected_model})
+                save(control / "input-lock.json", {"helpers": {
+                    "record.py": digest(b"record.py"), "evidence.py": digest(b"evidence.py"),
+                }})
+                config = {"version": 1}
+                owners = {}
+                for uid, slot in enumerate(pair.SLOTS, 2001):
+                    work = root / slot
+                    work.mkdir(mode=0o700)
+                    config[slot] = dict(
+                        destination=slot,
+                        workdir=str(work),
+                        profile=str(root / (slot + "-profile")),
+                        launcher="/usr/local/bin/orca",
+                        workspaceId="workspace-" + slot,
+                        runId="run-" + slot,
+                        terminal="terminal-" + slot,
+                        canaryMessageId="message-" + slot,
+                        canaryBodySha256=digest(slot.encode()),
+                    )
+                    owners[slot] = dict(
+                        boot="one-host",
+                        platform="test-fixture",
+                        namespaces=["one"],
+                        uid=uid,
+                        runtime=slot,
+                        pid=uid,
+                        home=slot,
+                        workdir=str(work),
+                        profile=config[slot]["profile"],
+                        socket="socket-" + slot,
+                        socketInode=[0, uid],
+                        marker=slot,
+                        message=slot,
+                        run=config[slot]["runId"],
+                    )
+                calls = []
+
+                def transport(ep, op, **payload):
+                    slot = ep["destination"]
+                    if op == "owner":
+                        return dict(owners[slot])
+                    if op == "deny":
+                        return dict(file="EACCES", metadata="EACCES", socket="EACCES", inbox="EACCES",
+                                    ownStorePeerRun="run_not_found")
+                    if op == "stage":
+                        return {"job": str(Path(ep["workdir"]) / ".orca-strict" / payload["key"] / payload["stage"])}
+                    if op == "cli":
+                        command, *args = payload["args"]
+                        if command == "worker-start":
+                            calls.append((slot, args[args.index("--agent") + 1], args[args.index("--model") + 1]))
+                            return {
+                                "ok": True,
+                                "result": {
+                                    "dispatchId": "d-" + slot,
+                                    "taskId": "t-" + slot,
+                                    "model": args[args.index("--model") + 1],
+                                },
+                            }
+                    raise AssertionError(op)
+
+                with patch.object(pair, "call", side_effect=transport):
+                    proof = pair.preflight(config)
+                    cohort = "b" * 32
+                    for slot, agent, model in (
+                        ("gemini", "antigravity", "gemini-4-neon"),
+                        ("opus", expected_agent, expected_model),
+                    ):
+                        stage = f"s001-{slot}_draft"
+                        spec = dict(kind=slot + "_draft", stage=stage, run="r-strict", parents={},
+                                    files=["report.md", "handoff.json"], workflow_sha256=digest(workflow),
+                                    **({"design_swarm": True} if slot == "opus" and opus_provider == "antigravity_swarm" else {}))
+                        job = Pilot(root).work / "jobs" / stage
+                        save(job / "assignment.json", spec)
+                        inputs = {"goal.md": b"shared neutral input"}
+                        for name, data in inputs.items():
+                            immutable(job / "inputs" / name, data)
+                        for name in ("record.py", "evidence.py"):
+                            immutable(job / name, name.encode())
+                        immutable(job / "AGENTS.md", workflow)
+                        immutable(job / "CLAUDE.md", b"@AGENTS.md\n")
+                        immutable(job / "prompt", (f"Work inside {job}\nPlacement: local Orca workspace.").encode())
+                        save(control / "mounts" / (stage + ".json"), dict(
+                            stage=stage, spec_sha256=digest((job / "assignment.json").read_bytes()),
+                            files={k: digest(v) for k, v in inputs.items()},
+                        ))
+                        row = dict(id=stage, role=spec["kind"], model=model, provider=agent,
+                                   pair=cohort, isolationProof=proof)
+                        pair.dispatch(root, config, row, job / "assignment.json", job / "prompt", job)
+                self.assertEqual(calls, [
+                    ("gemini", "antigravity", "gemini-4-neon"),
+                    ("opus", expected_agent, expected_model),
+                ])
+
 
 if __name__ == "__main__":
     unittest.main()

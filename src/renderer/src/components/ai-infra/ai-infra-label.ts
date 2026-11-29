@@ -1,4 +1,5 @@
 import type { Translate } from '@/i18n/use-translate'
+import type { AiInfraOpusProvider } from '../../../../shared/ai-infra/workflow'
 
 const workflowLabels: Record<string, string> = {
   G1: 'G1 · Topic and metrics',
@@ -48,4 +49,20 @@ const workflowLabels: Record<string, string> = {
 export function workflowLabel(t: Translate, value: string): string {
   const label = workflowLabels[value]
   return label ? t(`aiInfra.phase.${value}`, label) : value
+}
+
+export function opusProviderOptions(t: Translate): { value: AiInfraOpusProvider; label: string }[] {
+  return [
+    { value: 'claude', label: t('aiInfra.claude', 'Claude Code · opus') },
+    { value: 'antigravity', label: t('aiInfra.antigravity', 'Antigravity · claude-opus-5-5') },
+    {
+      value: 'antigravity_swarm',
+      label: t('aiInfra.antigravitySwarm', 'Antigravity Swarm · gemini-4-neon')
+    },
+    {
+      value: 'antigravity_gemini',
+      label: t('aiInfra.antigravityGemini', 'Antigravity · gemini-4-neon')
+    },
+    { value: 'codex', label: t('aiInfra.codex', 'Codex · gpt-6.2-astra') }
+  ]
 }

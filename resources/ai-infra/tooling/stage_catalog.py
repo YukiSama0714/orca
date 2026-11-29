@@ -78,6 +78,9 @@ ROLES = {
 
 BASELINE_KINDS = ("research", "metrics", "plan", "review", "baseline", "replication")
 FORK_CAPABILITY = "baseline_fork"
+SWARM_DESIGN_CAPABILITY = "antigravity_swarm_design"
+SWARM_DESIGN_GUIDE = "antigravity-swarm-design-guide.md"
+SWARM_DESIGN_STAGES = ("plan", "design", "opus_draft")
 IMPORTABLE_BASELINE_KINDS = frozenset((
     *BASELINE_KINDS, "baseline_analysis", "research_codebase", "research_external",
     "gemini_draft", "opus_draft", "design_arbiter", "deadlock_triage", "supplement",
@@ -253,17 +256,29 @@ def stage_parent_kinds(spec, parents):
 
 _MODEL_ROUTES = json.loads((Path(__file__).resolve().parent.parent / "model-routes.json").read_bytes())
 MODELS = {route: (value["provider"], value["model"]) for route, value in _MODEL_ROUTES.items()}
+OPUS_PROVIDERS = tuple(_MODEL_ROUTES["opus"]["providerRoutes"])
+
+
+def opus_provider_config(meta):
+    key = meta.get("opusProvider", _MODEL_ROUTES["opus"]["provider"])
+    config = _MODEL_ROUTES["opus"]["providerRoutes"].get(key)
+    if config is None:
+        raise ValueError("Unrecognized Opus provider")
+    return key, config
+
+
+def design_swarm_enabled(meta):
+    return bool(opus_provider_config(meta)[1].get("swarm"))
 
 
 def model_route(meta, route):
-    provider, model = MODELS[route]
+    provider, legacy_model = MODELS[route]
     if route != "opus":
-        return provider, model
-    provider = meta.get("opusProvider", provider)
-    provider_models = _MODEL_ROUTES[route]["providerModels"]
-    if provider not in provider_models:
-        raise ValueError("Unrecognized Opus provider")
-    selected = meta.get("opusModel", model)
-    if selected != model and selected != provider_models[provider]:
+        return provider, legacy_model
+    key, config = opus_provider_config(meta)
+    allowed = (config["model"], legacy_model) if key == "claude" else (config["model"],)
+    default_model = legacy_model if key == "claude" else config["model"]
+    selected = meta.get("opusModel", default_model)
+    if selected not in allowed:
         raise ValueError("Unsupported Opus model selection")
-    return provider, selected
+    return config["provider"], selected

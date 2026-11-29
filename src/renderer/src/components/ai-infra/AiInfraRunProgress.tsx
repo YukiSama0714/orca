@@ -184,7 +184,12 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
                 {workflowLabel(t, stage.role)}
               </Button>
               <span className="text-muted-foreground">
-                {stage.model} · {workerStatus(t, stage)}
+                {stage.designSwarm && stage.provider === 'antigravity'
+                  ? t('aiInfra.antigravitySwarmStage', 'Antigravity Swarm · {{model}}', {
+                      model: stage.model
+                    })
+                  : stage.model}{' '}
+                · {workerStatus(t, stage)}
               </span>
             </li>
           ))}

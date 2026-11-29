@@ -9,6 +9,7 @@ import { useAppStore } from '@/store'
 import type { AiInfraApi, AiInfraPreflight } from '../../../../shared/ai-infra/workflow'
 import { AiInfraPreflightBanner } from './AiInfraPreflightBanner'
 import { AiInfraSelect } from './AiInfraSelect'
+import { opusProviderOptions } from './ai-infra-label'
 import { entryDirtyFields, entrySshInput, type EntryInput } from './ai-infra-entry-fields'
 import { getAiInfraDesktop } from './ai-infra-desktop'
 import {
@@ -245,13 +246,7 @@ function EntryFields({
             label={t('aiInfra.opusProvider', 'Opus design model')}
             value={opusProvider}
             onChange={(value) => updateField('opusProvider', value)}
-            options={[
-              { value: 'claude', label: t('aiInfra.claude', 'Claude Code · opus') },
-              {
-                value: 'antigravity',
-                label: t('aiInfra.antigravity', 'Antigravity · claude-opus-5-5')
-              }
-            ]}
+            options={opusProviderOptions(t)}
           />
           <AiInfraSelect
             label={t('aiInfra.target', 'Experiment host')}
@@ -279,6 +274,14 @@ function EntryFields({
             ]}
           />
         </div>
+        {opusProvider === 'antigravity_swarm' && (
+          <p className="text-xs text-muted-foreground">
+            {t(
+              'aiInfra.antigravitySwarmHint',
+              'Runs a bounded 2–3 worker Antigravity swarm for baseline and implementation design stages.'
+            )}
+          </p>
+        )}
         {savedTargetFallbackNotice && (
           <p role="status" className="text-sm text-status-warning-text">
             {t(

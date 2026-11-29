@@ -22,14 +22,28 @@ import { inspectStrictPairConfig } from './strict-pair-config'
 
 const modelRoutes = lazyZodSchema(() => {
   const model = z.string().min(1)
+  const provider = z.enum(['antigravity', 'claude', 'codex'])
   const route = z.strictObject({
-    provider: z.enum(['antigravity', 'claude', 'codex']),
+    provider,
     model,
     roles: z.string().min(1)
   })
+  const opusProviderRoute = z.strictObject({
+    provider,
+    model,
+    swarm: z.boolean().optional()
+  })
   return z.strictObject({
     gemini: route,
-    opus: route.extend({ providerModels: z.strictObject({ claude: model, antigravity: model }) }),
+    opus: route.extend({
+      providerRoutes: z.strictObject({
+        claude: opusProviderRoute,
+        antigravity: opusProviderRoute,
+        antigravity_swarm: opusProviderRoute,
+        antigravity_gemini: opusProviderRoute,
+        codex: opusProviderRoute
+      })
+    }),
     sol: route,
     astra: route
   })
@@ -51,7 +65,8 @@ export type PreparedLocalCoordinator = {
   workspace: string
   opusModel: string
 }
-type Route = { model: string; roles: string; roleId: AiInfraPreflightCheck['roleIds'][number] }
+type RoleId = AiInfraPreflightCheck['roleIds'][number]
+type Route = { model: string; roles: string[]; roleIds: RoleId[] }
 type Agent = AiInfraPreflightCheck['agent']
 type OpusProvider = NonNullable<AiInfraPreflightRequest['opusProvider']>
 type Settings = ReturnType<typeof readWorkerStartModeSettings>
@@ -79,15 +94,24 @@ async function coordinatorSetup(input: AiInfraPreflightRequest, runtime: Runtime
     JSON.parse(await readFile(workflowResourcePath('model-routes.json'), 'utf8'))
   )
   const opusProvider = input.opusProvider ?? 'claude'
-  const opusModel = opus.providerModels[opusProvider]
+  const opusRoute = opus.providerRoutes[opusProvider]
+  const opusModel = opusRoute.model
   const routes = new Map<Agent, Route[]>()
   for (const { provider, model, roles, roleId } of [
     { ...gemini, roleId: 'gemini' },
     { ...astra, roleId: 'astra' },
     { ...sol, roleId: 'sol' },
-    { ...opus, provider: opusProvider, model: opusModel, roleId: 'opus' }
-  ] satisfies (Route & { provider: Agent })[]) {
-    routes.set(provider, [...(routes.get(provider) ?? []), { model, roles, roleId }])
+    { ...opus, provider: opusRoute.provider, model: opusModel, roleId: 'opus' }
+  ] satisfies { provider: Agent; model: string; roles: string; roleId: RoleId }[]) {
+    const entries = routes.get(provider) ?? []
+    const existing = entries.find((entry) => entry.model === model)
+    if (existing) {
+      existing.roles.push(roles)
+      existing.roleIds.push(roleId)
+    } else {
+      entries.push({ model, roles: [roles], roleIds: [roleId] })
+    }
+    routes.set(provider, entries)
   }
   if (!runtime) {
     return { error: 'runtime_unavailable' } as const
@@ -182,10 +206,10 @@ async function checkProvider(
       ? 'ready'
       : 'missing_model'
   }
-  const checks: AiInfraPreflightCheck[] = models.map(({ model, roleId }) => ({
+  const checks: AiInfraPreflightCheck[] = models.map(({ model, roleIds }) => ({
     agent,
     model,
-    roleIds: [roleId],
+    roleIds,
     status: unavailable(model),
     ...(mode && mode.mode !== 'structured' ? { launchReason: mode.reason } : {})
   }))
@@ -194,10 +218,10 @@ async function checkProvider(
   }
   const admissionError =
     mode && mode.mode !== 'structured'
-      ? `${agent}: enable the Chat launch surface in Settings for ${models.map((m) => m.roles).join(', ')}`
+      ? `${agent}: enable the Chat launch surface in Settings for ${models.flatMap((m) => m.roles).join(', ')}`
       : models
           .filter((_, index) => checks[index].status !== 'ready')
-          .map(({ model, roles }) => [roles, agent, model].join(' / '))
+          .map(({ model, roles }) => [roles.join(', '), agent, model].join(' / '))
           .join(', ')
   return { checks, admissionError }
 }

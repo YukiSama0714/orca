@@ -293,7 +293,11 @@ export function AiInfraRunDetail({
                     {t('aiInfra.dispatchedModel', 'Requested model')} ·{' '}
                     {stage.provider === 'claude' && stage.model === 'opus'
                       ? t('aiInfra.claude', 'Claude Code · opus')
-                      : [stage.provider, stage.model].filter(Boolean).join(' · ')}
+                      : stage.designSwarm && stage.provider === 'antigravity'
+                        ? t('aiInfra.antigravitySwarmStage', 'Antigravity Swarm · {{model}}', {
+                            model: stage.model
+                          })
+                        : [stage.provider, stage.model].filter(Boolean).join(' · ')}
                   </span>
                   <AiInfraStageChat runId={run.id} stage={stage} workspaceId={run.workspaceId} />
                   <AiInfraTaskContext runId={run.id} stage={stage} />

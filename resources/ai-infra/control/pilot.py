@@ -21,8 +21,10 @@ import development
 from comparison import IDENTITY_FIELDS
 from stage_catalog import (
     ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, ENGINE_GUIDE, ENGINE_GUIDE_STAGES,
-    FOLLOW_PREDECESSORS, FORK_CAPABILITY, MEASUREMENT_KINDS, POST_G2_KINDS, PROFILE_FILES, ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS,
-    STAGE_REFERENCES, has_capability, profile_claim_names, remote_kind, stage_parent_bounds,
+    FOLLOW_PREDECESSORS, FORK_CAPABILITY, MEASUREMENT_KINDS, POST_G2_KINDS, PROFILE_FILES, ROLES,
+    SMOKE_AUTHORS, SMOKE_REVIEWERS, STAGE_REFERENCES, SWARM_DESIGN_CAPABILITY, SWARM_DESIGN_GUIDE,
+    SWARM_DESIGN_STAGES, design_swarm_enabled, has_capability, profile_claim_names, remote_kind,
+    stage_parent_bounds,
 )
 from stage_prompts import render_stage_prompt
 
@@ -212,13 +214,18 @@ class Pilot:
             role_files = {role:bundle_file(role_dir+role+'.md') for _,role,_,_ in ROLES.values()
                           if role != 'facts' or meta.get('factsConversation')}
             references = {name:bundle_file('references/'+name) for name in ALL_REFERENCES}
-            lock = dict(request, workflow_version='1.9', workflow_sha256=digest(workflow), capabilities=CAPABILITIES,
+            extra_capabilities = []
+            if baseline_fork is not None:
+                extra_capabilities.append(FORK_CAPABILITY)
+            if design_swarm_enabled(meta):
+                references[SWARM_DESIGN_GUIDE] = bundle_file('references/'+SWARM_DESIGN_GUIDE)
+                extra_capabilities.append(SWARM_DESIGN_CAPABILITY)
+            lock = dict(request, workflow_version='1.9', workflow_sha256=digest(workflow),
+                        capabilities=sorted((*CAPABILITIES, *extra_capabilities)) if extra_capabilities else CAPABILITIES,
                         helpers={k:digest(v) for k,v in helpers.items()}, roles={k:digest(v) for k,v in role_files.items()},
                         references={k:digest(v) for k,v in references.items()})
             if target is None:
                 lock.pop('execution_target_sha256')
-            if baseline_fork is not None:
-                lock["capabilities"] = sorted((*CAPABILITIES, FORK_CAPABILITY))
             lock_bytes = encoded(lock)
 
         require(bool(workflow.strip()), 'AGENTS.md is empty')
@@ -258,6 +265,10 @@ class Pilot:
         require(("baseline_fork_sha256" in data) == os.path.lexists(self.store / "anchor/baseline-fork.json")
                 == ("source_goal_sha256" in data) == has_capability(data, FORK_CAPABILITY),
                 "baseline fork differs from input lock")
+        swarm = design_swarm_enabled(data['meta'])
+        require(swarm == has_capability(data, SWARM_DESIGN_CAPABILITY)
+                and (not swarm or SWARM_DESIGN_GUIDE in data.get('references', {})),
+                "swarm design settings differ from input lock")
         if "baseline_fork_sha256" in data:
             fork, _ = admission.load_baseline_fork(self.store, data["baseline_fork_sha256"])
             require(data["source_goal_sha256"] == fork["source_goal_sha256"], "frozen source goal differs from input lock")
@@ -321,11 +332,13 @@ class Pilot:
         if data.get("baseline_fork_sha256"):
             require(not mounted.keys() & extra.keys(), "extra inputs shadow frozen inputs")
         guides = has_capability(data, 'reference_guides')
-        if guides or has_capability(data, 'inference_engine_guardrails'):
+        if guides or has_capability(data, 'inference_engine_guardrails') or has_capability(data, SWARM_DESIGN_CAPABILITY):
             require(not any(name.startswith('references/') for name in extra), 'reference guides must come from the input lock')
         mounted.update(extra)
         if guides and spec['kind'] in ('plan', 'design') and 'arbiter' in spec['parents']:
             mounted['references/arbiter-graft-guide.md'] = self.reference_guide(data, 'arbiter-graft-guide.md')
+        if spec.get('design_swarm') is True and spec['kind'] in ('plan', 'design'):
+            mounted['references/' + SWARM_DESIGN_GUIDE] = self.reference_guide(data, SWARM_DESIGN_GUIDE)
         for alias,ref in spec['parents'].items():
             parent='stages/'+stage_id(ref['stage'])+'/'
             receipt_raw = admission.safe_file(self.store, parent+'receipt.json').read_bytes()
@@ -367,6 +380,8 @@ class Pilot:
             spec["baseline_fork_sha256"] = fork_sha
         if kind in BUSINESS_REVIEWS and has_capability(data, 'review_proof_basis'):
             spec['review_proof_basis'] = True
+        if has_capability(data, SWARM_DESIGN_CAPABILITY) and kind in SWARM_DESIGN_STAGES and not repair:
+            spec['design_swarm'] = True
         if kind=='design_arbiter':
             if has_capability(data, 'arbiter_pick_graft'):
                 spec['arbiter_pick_graft'] = True

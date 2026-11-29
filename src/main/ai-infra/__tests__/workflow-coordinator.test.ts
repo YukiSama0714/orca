@@ -309,3 +309,44 @@ it('preserves admission error ordering and requires the exact Claude id', async 
     'Confirm the following models in Orca_plus Settings: Baseline and implementation design / claude / opus'
   )
 })
+
+it('deduplicates shared models for non-Opus design providers without requiring Claude', async () => {
+  fixture.chatSettings.nativeChatProviders.claude = false
+  fixture.catalogRead.mockImplementation(async ({ agent }) => {
+    if (agent === 'claude') {
+      throw new Error('Claude should not be queried for non-Claude design providers.')
+    }
+    return listing(agent)
+  })
+
+  for (const opusProvider of ['antigravity_swarm', 'antigravity_gemini'] as const) {
+    const { preflight, prepared } = await inspectLocalCoordinator(
+      { ...request, opusProvider },
+      'prepare'
+    )
+    expect(preflight.ready).toBe(true)
+    expect(prepared?.opusModel).toBe('gemini-4-neon')
+    expect(preflight.checks).toEqual([
+      {
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        roleIds: ['gemini', 'opus'],
+        status: 'ready'
+      },
+      { agent: 'codex', model: 'gpt-6.2-astra', roleIds: ['astra'], status: 'ready' },
+      { agent: 'codex', model: 'gpt-6.2-sol', roleIds: ['sol'], status: 'ready' }
+    ])
+  }
+
+  const codexResult = await inspectLocalCoordinator(
+    { ...request, opusProvider: 'codex' },
+    'prepare'
+  )
+  expect(codexResult.preflight.ready).toBe(true)
+  expect(codexResult.prepared?.opusModel).toBe('gpt-6.2-astra')
+  expect(codexResult.preflight.checks).toEqual([
+    { agent: 'antigravity', model: 'gemini-4-neon', roleIds: ['gemini'], status: 'ready' },
+    { agent: 'codex', model: 'gpt-6.2-astra', roleIds: ['astra', 'opus'], status: 'ready' },
+    { agent: 'codex', model: 'gpt-6.2-sol', roleIds: ['sol'], status: 'ready' }
+  ])
+})

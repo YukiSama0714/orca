@@ -72,6 +72,23 @@ def render_stage_prompt(job, spec, data, *, repair, remote, fix):
                        '需要时运行 python3 -B remote_experiment.py profile --task 本任务Task --dispatch 本任务Dispatch。'
                        '提交诊断时，用 evidence.py 登记 remote-profile.json 并在 report.md 引用。'
                        'remote-profile-execution.json 会一同封存。')
+    if spec.get('design_swarm') is True:
+        if kind == 'opus_draft':
+            action += (
+                '\n本阶段显式启用 Antigravity Swarm 协作起草独立方案（等价于用户授权 /swarm）。'
+                '使用 swarm 工具组建 2 人只读小队（architect 负责核心架构与权衡、critic 负责边界条件与风险质疑），'
+                '所有成员使用 workspace:"inherit"（禁止编辑仓库或写入 out/，禁止创建 monitor 或 narrator）。'
+                '首回合调用 swarm add 后直接结束本回合以加载消息板工具并等待 [swarm] 唤醒，'
+                '后续用 read_board/post_message/swarm_wait 收敛意见；提交 record.py 前必须对所有成员执行 swarm kill。'
+                '严格遵守盲审隔离：成员与成稿均不得读取另一作者目录，out/report.md 不得提及模型名称、提供方或 swarm 协作过程。'
+            )
+        else:
+            action += (
+                '\n本阶段显式启用 Antigravity Swarm 协作设计（等价于用户授权 /swarm）。'
+                '先读取 inputs/references/antigravity-swarm-design-guide.md 并按其中的 2–3 人只读小队流程执行；'
+                '所有成员使用 workspace:"inherit"（只读分析，禁止编辑仓库或直接写 out/），由你统一汇总写入 out/；'
+                '运行 record.py 前必须对所有已创建的 swarm 成员执行 swarm kill。'
+            )
     proof = ('没有随包证据时可省略 evidence.json。' if MANIFEST not in spec['files']
              else '按 assignment.json 提交证据清单。')
     if not spec['evidence_required'] and MANIFEST in spec['files']:

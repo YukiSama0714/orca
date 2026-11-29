@@ -14,7 +14,14 @@ export const aiInfraSsh = lazyZodSchema(() =>
 
 const routes = ['single', 'dual', 'strict'] as const
 const templates = ['vllm', 'fcfs'] as const
-const opusProviders = ['claude', 'antigravity'] as const
+const opusProviders = [
+  'claude',
+  'antigravity',
+  'antigravity_swarm',
+  'antigravity_gemini',
+  'codex'
+] as const
+export type AiInfraOpusProvider = (typeof opusProviders)[number]
 
 export const aiInfraCreate = lazyZodSchema(() =>
   z.strictObject({
@@ -214,6 +221,7 @@ export const aiInfraRun = lazyZodSchema(() =>
         model: z.string(),
         resolvedModel: z.string().optional(),
         provider: z.string().optional(),
+        designSwarm: z.boolean().optional(),
         status: z.string(),
         imported: z.boolean().optional(),
         session: z.string().optional(),

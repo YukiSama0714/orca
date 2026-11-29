@@ -17,6 +17,7 @@ import { useTranslate } from '@/i18n/use-translate'
 import type { AiInfraApi, AiInfraFork, AiInfraRun } from '../../../../shared/ai-infra/workflow'
 import { AiInfraPreflightBanner } from './AiInfraPreflightBanner'
 import { AiInfraSelect } from './AiInfraSelect'
+import { opusProviderOptions } from './ai-infra-label'
 
 export function AiInfraForkDialog({
   run,
@@ -158,14 +159,16 @@ export function AiInfraForkDialog({
               label={t('aiInfra.opusProvider', 'Opus design model')}
               value={opusProvider}
               onChange={setOpusProvider}
-              options={[
-                { value: 'claude', label: t('aiInfra.claude', 'Claude Code · opus') },
-                {
-                  value: 'antigravity',
-                  label: t('aiInfra.antigravity', 'Antigravity · claude-opus-5-5')
-                }
-              ]}
+              options={opusProviderOptions(t)}
             />
+            {opusProvider === 'antigravity_swarm' && (
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  'aiInfra.antigravitySwarmHint',
+                  'Runs a bounded 2–3 worker Antigravity swarm for baseline and implementation design stages.'
+                )}
+              </p>
+            )}
           </fieldset>
           <AiInfraPreflightBanner
             workspaceId={run.workspaceId}

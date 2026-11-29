@@ -27,7 +27,8 @@ from development import git, commit, checkout
 from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_bytes, record_entry
 from stage_catalog import (
     ALLOWED_DIRECT_IMPORTED_PARENTS, BUSINESS_REVIEWS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
-    MODELS, ROLES, has_capability, model_route,
+    MODELS, OPUS_PROVIDERS, ROLES, SWARM_DESIGN_CAPABILITY, SWARM_DESIGN_STAGES, design_swarm_enabled,
+    has_capability, model_route,
 )
 from stage_context import chat_visibility, isolated_chat, stage_context
 from task_inputs import (
@@ -67,6 +68,8 @@ def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
         row["follow"] = follow
     if repair:
         row["repair"] = repair
+    if design_swarm_enabled(state) and role in SWARM_DESIGN_STAGES and not repair:
+        row["designSwarm"] = True
     state["stages"].append(row)
     return row
 
@@ -173,7 +176,7 @@ def create(root, req):
         "unknown design route",
     )
     require(
-        req.get("opusProvider", "claude") in ("claude", "antigravity"),
+        req.get("opusProvider", "claude") in OPUS_PROVIDERS,
         "unsupported Opus provider",
     )
     model_route(req, "opus")
@@ -257,7 +260,7 @@ def _fork_request(req):
     normalized = {**req, "workspace": str(workspace), "sourceRoot": str(source.resolve()),
                   "designRoute": req.get("designRoute", "single"), "opusProvider": req.get("opusProvider", "claude")}
     require(normalized["designRoute"] in ("single", "dual", "strict"), "unknown design route")
-    require(normalized["opusProvider"] in ("claude", "antigravity"), "unsupported Opus provider")
+    require(normalized["opusProvider"] in OPUS_PROVIDERS, "unsupported Opus provider")
     model_route(normalized, "opus")
     return normalized
 
@@ -1161,8 +1164,13 @@ def pending_wait(lock, row, pending):
     if wait and wait["kind"] == "provider_usage_limit":
         return wait
     clock = activity_ms(now())
+    swarm_stage = (
+        has_capability(lock, SWARM_DESIGN_CAPABILITY)
+        and row["role"] in SWARM_DESIGN_STAGES
+        and not row.get("repair")
+    )
     if (wait and wait["kind"] == "waiting_worker_receipt"
-            and clock - wait["endedAt"] >= stall_ms("RECEIPT", 600)):
+            and clock - wait["endedAt"] >= stall_ms("RECEIPT", 1200 if swarm_stage else 600)):
         return {**wait, "stalled": True}
     remote = row["role"] in MEASUREMENT_KINDS and lock.get("execution_target_sha256")
     limit = stall_ms("REMOTE", 3600) if remote else stall_ms("STAGE", 1500)
@@ -1229,9 +1237,18 @@ def advance(root, state, recover):
         if row["status"] == "ready":
             data, fix, blind_proposals = prepare_task(root, p, state, row, lock=lock)
             assigned_model = (row["provider"], row["model"])
-            route = next(
-                (name for name in MODELS if model_route(state, name) == assigned_model),
-                ROLES[row["role"]][0],
+            default_route = ROLES[row["role"]][0]
+            route = (
+                default_route
+                if model_route(state, default_route) == assigned_model
+                else next(
+                    (
+                        name
+                        for name in ("gemini", "sol", "astra", "opus")
+                        if model_route(state, name) == assigned_model
+                    ),
+                    default_route,
+                )
             )
             launch = p.start(
                 row["id"],
@@ -1335,6 +1352,7 @@ def shown(root, state):
                 "model",
                 "resolvedModel",
                 "provider",
+                "designSwarm",
                 "status",
                 "session",
                 "dispatchId",
