@@ -18,6 +18,7 @@ BUNDLE = Path(__file__).resolve().parents[2] / "resources/ai-infra"
 sys.path.insert(0, str(BUNDLE))
 import engine
 import admission
+import baseline_snapshot
 import comparison
 import development
 import evidence
@@ -42,6 +43,78 @@ PRE_REV6_CAPABILITIES = [
 REV6_CAPABILITIES = ["reference_guides", "review_proof_basis", "experiment_ledger", "arbiter_pick_graft"]
 LEDGER_PREVIEW = {"stageId": "__run__", "name": "experiments.tsv"}
 SMOKE_COMMAND = "python script.py --mode smoke"
+
+
+class VariantComparison(unittest.TestCase):
+    def test_vllm_pareto_uses_independent_complete_workloads_and_verified_criteria(self):
+        def raw(value, *, protocol="closed", workload="decode", direction="higher_is_better", short=False):
+            measurements = [dict(metric="TT|F* [link]<tag>\t\u2028_", cohort="one",
+                                 unit="tokens/s", statistic="mean", value=value, direction=direction)]
+            if not short:
+                measurements.extend([
+                    dict(metric="negative baseline", cohort="one", unit="ms", statistic="p99", value=-2 if value == 1 else -1),
+                    dict(metric="zero baseline", cohort="one", unit="ns", statistic="mean", value=0 if value == 1 else 10),
+                    dict(metric="overflow", cohort="one", unit="ns", statistic="mean", value=1e-300 if value == 1 else 1e300),
+                ])
+            return engine.encoded({"measurements": measurements, "workload": workload,
+                                   **({"protocol": protocol} if protocol is not None else {})})
+
+        criteria = "a" * 64
+        info = {"baseline_ref": {"stage": "s007-baseline"}, "baseline_family_key": "a" * 64,
+                "baseline_criteria_sha256": criteria}
+
+        def variant(label, body, **kwargs):
+            return {"label": label, "raw_bytes": body, "verdict": "passed", "criteria_sha256": criteria, **kwargs}
+
+        variants = [
+            variant("winner", raw(3)), variant("dominated", raw(2)), variant("changed protocol", raw(5, protocol="open")),
+            variant("missing protocol", raw(6, protocol=None)), variant("direction drift", raw(5, direction="lower_is_better")),
+            {**variant("amended", raw(4)), "criteria_sha256": "b" * 64},
+            {**variant("unknown", raw(7), unknown_reasons=["local_unfingerprinted"]), "criteria_sha256": None},
+            variant("short but complete", raw(0, short=True)), variant("baseline regression", raw(0.5)),
+        ]
+        report = comparison.compare_variants(info, raw(1), variants)
+        frontier = report.split("## Pareto frontier\n")[1].split("\n\n")[0]
+        self.assertEqual(frontier, "- winner")
+        self.assertIn("baseline regression — TT", report)
+        self.assertIn("changed protocol — workload\\_protocol\\_mismatch", report)
+        self.assertIn("missing protocol — workload\\_protocol\\_incomplete", report)
+        self.assertIn("direction drift — baseline\\_directed\\_metrics", report)
+        self.assertIn("| amended | passed | amended |", report)
+        self.assertIn("| unknown | passed | unknown | local\\_unfingerprinted |", report)
+        self.assertIn("10 (Δ +10 / n/a%)", report)
+        self.assertIn("-1 (Δ +1 / +50.00%)", report)
+        self.assertIn("1e+300 (Δ +1e+300 / n/a%)", report)
+        self.assertIn(r"TT\|F\* \[link\]\<tag\> \_", report)
+        for malformed in (b"{", b"[]", b'{"measurements":[{"value":true}]}'):
+            outcome = comparison.parse_vllm_variant_measurements(malformed)
+            self.assertEqual((len(outcome), outcome[:4]), (5, ("non_standard", {}, {}, None)))
+
+    def test_fcfs_workload_requires_six_interleaved_cells(self):
+        data = {"source_sha256": {"queue.py": "a" * 64}, "semantics": {"case": "same"}, "mode": "full", "status": "complete",
+                "cells": [{"n": n, "position": position, "pairs": [
+                    {"a_ns": 100, "b_ns": i + n, "order": ("AB", "BA")[i % 2]} for i in range(15)]}
+                    for n in (128, 4096) for position in ("head", "middle", "tail")]}
+        status, cells = comparison.parse_fcfs_variant_cells(engine.encoded(data), expected_source_sha=data["source_sha256"])
+        self.assertEqual((status, cells), ("ok", {
+            (128, "head"): 135, (128, "middle"): 135, (128, "tail"): 135,
+            (4096, "head"): 4103, (4096, "middle"): 4103, (4096, "tail"): 4103,
+        }))
+        self.assertEqual(comparison.parse_fcfs_variant_cells(engine.encoded(data), expected_semantics={"case": "other"}),
+                         ("non_standard", {}))
+        data["cells"][0]["pairs"][0]["order"] = "BA"
+        self.assertEqual(comparison.parse_fcfs_variant_cells(engine.encoded(data)), ("non_standard", {}))
+
+    def test_environment_comparability_requires_positive_evidence_on_both_sides(self):
+        probes = {"cuda_visible_devices": {"status": "unset"}, "host_gpus": {"status": "ok", "gpus": []},
+                  "packages": {"status": "ok", "items": {"torch": {"status": "not_installed"}}}}
+        baseline = {"remote_execution": {"environment": {**probes, "source": {"kind": "checkout", "head": "a", "dirty": False}}}}
+        candidate = {"remote_execution": {"environment": {**probes, "source": {"kind": "candidate", "candidate_base": "a",
+                                                                                 "candidate_tree": "b"}}}}
+        self.assertEqual(comparison.environment_comparability(baseline, candidate)[1:], ([], []))
+        del candidate["remote_execution"]["environment"]["host_gpus"]
+        self.assertEqual(comparison.environment_comparability(baseline, candidate)[1:], ([], ["unavailable:host_gpus"]))
+        self.assertEqual(comparison.environment_comparability({}, {})[1:], ([], ["local_unfingerprinted"]))
 
 
 def finding(**fields):
@@ -477,7 +550,7 @@ class Recorder:
             target = engine.load(job / "inputs/execution-target.json")
             proof = dict(identity=identity, target_sha256=remote, host="fixture", machine="fixture",
                          python=target["python"], python_version="fixture",
-                         source_root=target["source_root"], facts_sha256="fixture",
+                         source_root=target["source_root"], facts_sha256=assignment.get("execution_facts_sha256", {}),
                          bench_sha256=digest((out / admission.SMOKE_AUTHORS[kind]).read_bytes()) if kind in admission.SMOKE_AUTHORS
                          else assignment["execution_bench_sha256"],
                          raw_sha256=digest((out / raw_name).read_bytes()))
@@ -1282,6 +1355,530 @@ class CandidateWorkflow(unittest.TestCase):
         self.measure()
         self.decide("develop")
 
+    def frozen_source(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        self.assertTrue(self.run["canForkBaseline"])
+
+    def fork_target(self, name, **extra):
+        return self.root.parent / name, {
+            "sourceRoot": str(self.root), "id": name, "runId": "native_" + name,
+            "workspace": str(self.workspace), "workspaceId": "variant-folder", "terminal": "variant-terminal",
+            **extra,
+        }
+
+    def enter_fork(self, root, run):
+        self.root, self.run, self.pilot = root, run, Pilot(root)
+        self.native.dispatched.clear()
+        self.native.completed.clear()
+
+    def finish_variant(self):
+        for kind in ("design", "design_review", "implementation", "code_review", "candidate_verification"):
+            self.seal(kind)
+        self.assertEqual(self.run["phase"], "G3")
+
+    def test_local_fork_cli_comparison_preserves_source_and_rejects_changed_candidate(self):
+        self.frozen_source()
+        source = self.root
+        original = tree_files(source)
+        dest, req = self.fork_target("variant", goal="A second candidate")
+
+        def cli(root, action, request):
+            result = subprocess.run([sys.executable, str(BUNDLE / "engine.py"), "--root", str(root), action],
+                                    input=json.dumps(request), text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        run = cli(dest, "fork", req)
+        self.assertEqual(run["gate"]["choices"], ["develop", "amend_criteria", "stop"])
+        self.assertEqual(run["forkedFrom"], {"sourceRun": "run_fixture", "rootRunId": "infra-check", "parentRunId": "infra-check"})
+        self.assertEqual(run["baselineFamilyKey"], self.run["baselineFamilyKey"])
+        self.assertTrue(all(r["imported"] and not (r.keys() & {"session", "dispatchId"}) for r in run["stages"]))
+        self.assertNotIn("baseline_fork", json.loads(original["control/input-lock.json"])["capabilities"])
+        sample = run["stages"][0]
+        for action in ("context", "isolated-chat"):
+            with self.assertRaisesRegex(ValueError, "belongs to the source Run"):
+                engine.operate(dest, action, {"stageId": sample["id"]})
+        self.enter_fork(dest, run)
+        self.decide("develop")
+        self.finish_variant()
+        self.decide("revise_design", note="Compare a separate implementation", criteria="Measure the tail")
+        self.finish_variant()
+        request = {"stageId": "__run__", "name": "variant-comparison.md"}
+        one = cli(dest, "artifact", request)
+        self.assertEqual(set(one), {"text"})
+        self.assertIn("no\\_results\\_file", one["text"])
+        self.assertIn("| passed | base | local\\_unfingerprinted |", one["text"])
+        self.assertIn("| passed | amended | local\\_unfingerprinted |", one["text"])
+        family = cli(dest, "compare-family", {"roots": [str(source), str(dest), str(source)]})
+        self.assertEqual(set(family), {"text", "variantCount", "baselineFamilyKey"})
+        self.assertEqual((family["baselineFamilyKey"], family["variantCount"]), (run["baselineFamilyKey"], 3))
+        self.assertLess(family["text"].index("| variant / "), family["text"].index("| infra-check |"))
+        self.assertEqual(tree_files(source), original)
+        candidate = engine.latest(self.state(), "candidate_verification")
+        (self.pilot.control / "preflight" / (candidate["id"] + ".json")).unlink()
+        self.assertIn("| passed | unknown | local\\_unfingerprinted |", cli(dest, "artifact", request)["text"])
+        out = engine.package(dest, candidate) / "files"
+        original_handoff = (out / "handoff.json").read_bytes()
+        (out / "handoff.json").write_bytes(original_handoff + b" ")
+        with self.assertRaisesRegex(ValueError, "frozen artifact changed"):
+            engine.operate(dest, "artifact", request)
+
+    def test_ssh_fork_keeps_exact_target_and_checks_the_remote_candidate(self):
+        self.initialize_remote()
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture_with_environment):
+            self.approve_topic()
+            self.seal("plan")
+            self.seal("review")
+            self.measure()
+            dest, req = self.fork_target("ssh-variant")
+            target = (self.pilot.store / "anchor/execution-target.json").read_bytes()
+            self.enter_fork(dest, engine.operate(dest, "fork", req))
+            self.assertEqual((self.pilot.store / "anchor/execution-target.json").read_bytes(), target)
+            self.decide("develop")
+            self.finish_variant()
+        self.assertIn("source_base_provenance", self.run["gate"]["summary"])
+        request = {"stageId": "__run__", "name": "variant-comparison.md"}
+        self.assertIn("unavailable:packages", engine.operate(dest, "artifact", request)["text"])
+        result = engine.package(dest, engine.latest(self.state(), "candidate_verification")) / "files/results.json"
+        result.write_bytes(result.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "results.json"):
+            engine.operate(dest, "artifact", request)
+
+    def test_fcfs_fork_reconciles_and_pins_provenance_before_develop(self):
+        commit = engine.git(self.workspace, "rev-parse", "HEAD").decode().strip()
+        facts_for = engine.facts_for
+
+        def facts(*args, **kwargs):
+            frozen = facts_for(*args, **kwargs)
+            provenance = json.loads(frozen["provenance.json"])
+            frozen["provenance.json"] = engine.encoded({**provenance, "commit": commit})
+            return frozen
+
+        with patch.object(engine, "facts_for", side_effect=facts):
+            self.initialize(template="fcfs")
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.measure_fcfs()
+        dest, req = self.fork_target("fcfs-variant")
+        self.enter_fork(dest, engine.operate(dest, "fork", req))
+        provenance = dest / "origin/facts/provenance.json"
+        raw = provenance.read_bytes()
+        provenance.write_bytes(raw + b" ")
+        with self.assertRaisesRegex(ValueError, "FCFS provenance changed"):
+            self.decide("develop")
+        provenance.write_bytes(raw)
+        self.decide("develop")
+        self.finish_variant()
+
+    def test_legacy_facts_and_dual_or_strict_design_work_after_source_workspace_deletion(self):
+        with patch.dict(engine.ROLES):
+            for role in ("research_codebase", "research_external", "baseline_analysis", "design_arbiter"):
+                del engine.ROLES[role]
+            self.initialize(legacy=True)
+        path = self.pilot.control / "input-lock.json"
+        lock = engine.load(path)
+        del lock["meta"]["template"]
+        path.write_bytes(engine.encoded(lock))
+        (self.pilot.control / "run-meta.json").write_bytes(engine.encoded(lock["meta"]))
+        initialized = self.pilot.control / "initialized.json"
+        initialized.write_bytes(engine.encoded({**engine.load(initialized), "input_lock_sha256": digest(path.read_bytes())}))
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        source = self.root
+        workspace = source.parent / "new-workspace"
+        engine.git(source.parent, "clone", "-q", str(self.workspace), str(workspace))
+        shutil.rmtree(self.workspace)
+        self.workspace = workspace
+        for route in ("dual", "strict") if os.name == "posix" else ("dual",):
+            with self.subTest(route=route):
+                self.root = source
+                dest, req = self.fork_target(route, designRoute=route)
+                self.enter_fork(dest, engine.operate(dest, "fork", req))
+                (dest / "strict-pair.json").write_text("{}")
+                with patch.object(strict_pair, "preflight", return_value={"attested": True}):
+                    self.decide("develop")
+                for role in ("gemini_draft", "opus_draft", "design_arbiter"):
+                    self.seal(role)
+                self.finish_variant()
+
+    def test_real_native_dispatch_filters_imports_and_keeps_native_dependencies(self):
+        self.frozen_source()
+        dest, req = self.fork_target("native-variant")
+        self.enter_fork(dest, engine.operate(dest, "fork", req))
+        self.decide("develop")
+        for role in ("design", "design_review", "implementation"):
+            self.seal(role)
+        state = self.state()
+        row = next(row for row in state["stages"] if row["role"] == "candidate_verification")
+        invoked = []
+
+        def invoke(command, *args):
+            invoked.append((command, args))
+            return {"taskId": "native-task", "dispatchId": "native-dispatch", "runId": "native_native-variant"}
+
+        driver = NativeDriver(self.pilot.control, invoke=invoke)
+        pilot = Pilot(dest, native=driver)
+        for option in ("follow", "repair"):
+            with self.assertRaisesRegex(ValueError, "imported stage"):
+                pilot.start(row["id"], row["role"], row["parents"], **{option: row["parents"]["baseline"]})
+        for role in ("design", "design_review", "implementation"):
+            dep = self.stage(role)["id"]
+            save(driver.file(dep, "done"), self.native.completed[dep])
+        inputs, fix, _ = engine.prepare_task(dest, pilot, state, row)
+        with patch.object(pilot, "transport", return_value=driver):
+            pilot.start(row["id"], row["role"], row["parents"], supplied=inputs, fix=fix)
+        command, args = invoked[0]
+        self.assertEqual(command, "worker-start")
+        self.assertEqual(json.loads(args[args.index("--deps") + 1]),
+                         ["task_s010-design", "task_s011-design_review", "task_s012-implementation"])
+        self.assertEqual(self.assignment(row)["parents"]["baseline"]["stage"], "s007-baseline")
+
+    def test_fork_historical_closure_never_exposes_old_analysis_or_plan_triage_as_direct_parents(self):
+        self.initialize(designRoute="dual")
+        self.approve_topic()
+        gemini, opus, arbiter = [self.seal(role) for role in ("gemini_draft", "opus_draft", "design_arbiter")]
+        for _ in range(2):
+            self.seal("plan")
+            self.seal("review", rejected=True)
+        triage = self.seal("deadlock_triage")
+        self.decide("revise")
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        older_baseline, older_analysis = self.stage("baseline"), self.stage("baseline_analysis")
+        old_replication = self.stage("replication")
+        self.decide("replan_baseline", note="Freeze the new workload")
+        state = self.state()
+        state["stages"] = [row for row in state["stages"] if row["status"] == "sealed"]
+        dest, req = self.fork_target("historical", goal="Change the design goal")
+        running = self.state()
+        self.write_state(state)
+        with self.assertRaisesRegex(ValueError, "uncommitted baseline replan"):
+            engine.operate(dest, "fork", req)
+        self.write_state(running)
+        self.seal("plan")
+        self.seal("review")
+        self.seal("baseline")
+        self.seal("replication")
+        run = engine.operate(dest, "fork", req)
+        self.assertTrue({gemini["id"], opus["id"], arbiter["id"], triage["id"], older_analysis["id"], old_replication["id"]}
+                        <= {row["id"] for row in run["stages"]})
+        self.assertNotIn("analysisStageId", run["gate"])
+        sibling, other = self.fork_target("stopped-historical")
+        stopped = engine.operate(sibling, "fork", other)
+        self.enter_fork(sibling, stopped)
+        self.decide("stop")
+        meta = self.distill("stopped", "stop")
+        self.assertTrue({"deadlock_triage", "baseline_analysis"}.isdisjoint(self.assignment(meta)["parents"]))
+        self.enter_fork(dest, run)
+        self.decide("develop")
+        design = self.start("design")
+        self.assertEqual(int(design["id"].split("-")[0][1:]),
+                         max(int(row["id"].split("-")[0][1:]) for row in run["stages"]) + 1)
+        spec = self.assignment(design)
+        self.assertNotIn("baseline_analysis", spec["parents"])
+        state = self.state()
+        for alias, inherited in (("gemini_draft", gemini), ("opus_draft", opus), ("arbiter", arbiter)):
+            row = engine.stage_by_id(state, inherited["id"])
+            bad = {**spec, "parents": {**spec["parents"], alias: {"stage": row["id"], "sha256": row["sha256"]}}}
+            with self.assertRaisesRegex(ValueError, "unapproved direct imported parent"):
+                admission.preflight(self.pilot.store, bad)
+        for name in ("source-goal.md", "facts/BRIEF.md"):
+            with self.assertRaisesRegex(ValueError, "shadow"):
+                self.pilot.inputs(self.pilot.lock(), spec, {name: b"override"})
+        baseline = self.pilot.store / "stages" / spec["parents"]["baseline"]["stage"] / "receipt.json"
+        raw = baseline.read_bytes()
+        baseline.write_bytes(raw + b" ")
+        with self.assertRaisesRegex(ValueError, "parent receipt changed during projection"):
+            self.pilot.inputs(self.pilot.lock(), spec, {})
+        baseline.write_bytes(raw)
+        self.finish_variant()
+        state = self.state()
+        candidate = engine.latest(state, "candidate_verification")
+        receipt = engine.package(dest, candidate) / "receipt.json"
+        raw = receipt.read_bytes()
+        tampered = json.loads(raw)
+        older = engine.stage_by_id(state, older_baseline["id"])
+        tampered["parents"]["baseline"] = {"stage": older["id"], "sha256": older["sha256"]}
+        body = admission.encode(tampered)
+        receipt.write_bytes(body)
+        candidate["sha256"] = digest(body)
+        self.write_state(state)
+        with self.assertRaisesRegex(ValueError, "does not bind the displayed baseline"):
+            engine.operate(dest, "compare-family", {"roots": []})
+        receipt.write_bytes(raw)
+        candidate["sha256"] = digest(raw)
+        self.write_state(state)
+        self.decide("revise_design", note="Try another approach")
+        for _ in range(2):
+            self.seal("design")
+            self.seal("design_review", rejected=True)
+        native_triage = self.seal("deadlock_triage")
+        self.decide("stop")
+        meta = self.distill("stopped", "stop")
+        self.assert_parent(meta, "deadlock_triage", native_triage)
+
+    def test_fork_chains_amended_criteria_without_reopening_the_original_run(self):
+        self.frozen_source()
+        source = self.root
+        middle, first = self.fork_target("middle", goal="Middle goal")
+        self.enter_fork(middle, engine.operate(middle, "fork", first))
+        manifest_name = "control/store/anchor/baseline-fork.json"
+        manifest = engine.load(middle / manifest_name)
+        self.decide("amend_criteria", note="Measure tails explicitly", criteria="Measure p99\nLimit allocation")
+        criteria = self.state()["criteria"]
+        shutil.rmtree(source)
+        leaf, second = self.fork_target("leaf")
+        run = engine.operate(leaf, "fork", second)
+        self.assertEqual(engine.operate(middle, "fork", first)["baselineFamilyKey"], run["baselineFamilyKey"])
+        leaf_manifest = engine.load(leaf / manifest_name)
+        self.assertEqual(run["forkedFrom"], {"sourceRun": "run_fixture", "rootRunId": "infra-check", "parentRunId": "middle"})
+        self.assertEqual(leaf_manifest["baseline_criteria_sha256"], manifest["baseline_criteria_sha256"])
+        self.assertEqual(leaf_manifest["inherited_criteria_sha256"], digest(engine.encoded(criteria)))
+        self.assertNotEqual(leaf_manifest["inherited_criteria_sha256"], manifest["inherited_criteria_sha256"])
+        self.enter_fork(leaf, run)
+        self.assertEqual(self.state()["decisions"], [])
+        self.assertEqual([row["kind"] for row in self.ledger()], ["fork_origin"])
+        self.decide("stop")
+        self.distill("stopped", "stop")
+
+    def test_fork_work_area_crash_and_both_create_fork_collision_orders(self):
+        self.frozen_source()
+        source = self.root
+
+        def create_from(req, name):
+            fields = {key: req[key] for key in ("id", "workspaceId", "workspace", "terminal")}
+            return engine.operate(source.parent / name, "create", {**fields, "runId": name, "goal": "Independent"})
+
+        _, collision = self.fork_target("create-wins")
+        create_from(collision, "ordinary-first")
+        with self.assertRaisesRegex(ValueError, "belongs to another Run"):
+            engine.operate(source.parent / "fork-second", "fork", collision)
+        for after in (False, True):
+            with self.subTest(after=after):
+                dest, req = self.fork_target("renamed" if after else "staged")
+                work = self.workspace.resolve() / ".orca/ai-infra" / req["id"]
+                rename = os.rename
+
+                def interrupt(old, new):
+                    if new == work:
+                        with closing(sqlite3.connect(work.parent / ".work-locks.sqlite", timeout=0)) as competitor:
+                            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                                competitor.execute("BEGIN IMMEDIATE")
+                    if new != work or after:
+                        rename(old, new)
+                    if new == work:
+                        raise InterruptedError("work reservation interrupted")
+
+                with patch("pilot.os.rename", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    engine.operate(dest, "fork", req)
+                self.assertEqual(os.path.lexists(work), after)
+                if after:
+                    self.assertEqual(engine.load(work / ".run-owner.json"),
+                                     {"root": str(dest.resolve()), "id": req["id"], "runId": req["runId"]})
+                    with self.assertRaisesRegex(ValueError, "belongs to another Run"):
+                        create_from(req, "foreign-create")
+                    with self.assertRaisesRegex(ValueError, "belongs to another Run"):
+                        engine.operate(source.parent / "foreign-fork", "fork", {**req, "runId": "foreign"})
+                else:
+                    (work.parent / ("." + work.name + ".init.interrupted")).mkdir()
+                self.assertEqual(engine.operate(dest, "fork", req)["phase"], "G2")
+        dest, legacy = self.fork_target("legacy-owner")
+        (self.workspace / ".orca/ai-infra" / legacy["id"]).mkdir()
+        with self.assertRaisesRegex(ValueError, "without matching fork ownership"):
+            engine.operate(dest, "fork", legacy)
+        self.assertEqual(create_from(legacy, "legacy-create")["id"], legacy["id"])
+        nested = source / "nested-workspace"
+        nested.mkdir()
+        dest, req = self.fork_target("nested", workspace=str(nested))
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            engine.operate(dest, "fork", req)
+        self.assertFalse(dest.exists())
+        self.assertFalse((nested / ".orca").exists())
+
+    def test_prepared_fork_retries_the_same_snapshot_after_the_source_replans(self):
+        self.frozen_source()
+        dest, req = self.fork_target("retry")
+        key = self.run["baselineFamilyKey"]
+        with patch.object(engine, "_publish_fork", side_effect=InterruptedError("after checkpoint")):
+            with self.assertRaises(InterruptedError):
+                engine.operate(dest, "fork", req)
+        checkpoint = dest / "origin/fork-checkpoint.json"
+        raw = checkpoint.read_bytes()
+        self.decide("replan_baseline", note="Advance the source only")
+        with self.assertRaisesRegex(ValueError, "request differs"):
+            engine.operate(dest, "fork", {**req, "goal": "Changed"})
+        changed = json.loads(raw)
+        changed["criteria"][0]["statement"] = "Changed"
+        checkpoint.write_bytes(engine.encoded(changed))
+        with self.assertRaisesRegex(ValueError, "criteria"):
+            engine.operate(dest, "fork", req)
+        checkpoint.write_bytes(raw)
+        fact = self.root / "origin/facts/BRIEF.md"
+        contents = fact.read_bytes()
+        fact.write_bytes(contents + b" ")
+        with self.assertRaisesRegex(ValueError, "fork snapshot bytes changed"):
+            engine.operate(dest, "fork", req)
+        fact.write_bytes(contents)
+        run = engine.operate(dest, "fork", req)
+        self.assertEqual(run["baselineFamilyKey"], key)
+        self.assertEqual(run["decisions"], [])
+
+    def test_readonly_family_rejects_wrong_template_family_and_wal_primary(self):
+        self.frozen_source()
+        root = self.root
+        sibling, request = self.fork_target("different-family")
+        state = self.state()
+        self.write_state({**state, "template": "fcfs"})
+        with self.assertRaisesRegex(ValueError, "template differs"):
+            engine.operate(sibling, "fork", request)
+        self.write_state(state)
+        engine.operate(sibling, "fork", request)
+        foreign = self.root.parent / "foreign-source"
+        req = engine.load(root / "origin/request.json")
+        self.root = foreign
+        self.initialize(id="foreign", runId="foreign-native", workspaceId=req["workspaceId"])
+        self.native.dispatched.clear()
+        self.native.completed.clear()
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.measure()
+        with self.assertRaisesRegex(ValueError, "different baseline family"):
+            engine.operate(sibling, "compare-family", {"roots": [str(foreign)]})
+        with closing(sqlite3.connect(root / "workflow.sqlite")) as database:
+            self.assertEqual(database.execute("PRAGMA journal_mode=wal").fetchone(), ("wal",))
+        files = tree_files(root)
+        self.assertNotIn("workflow.sqlite-wal", files)
+        for action, request in (("compare-family", {"roots": []}),
+                                ("artifact", {"stageId": "__run__", "name": "variant-comparison.md"})):
+            with self.assertRaisesRegex(ValueError, "WAL-mode workflow database"):
+                engine.operate(root, action, request)
+        self.assertEqual(tree_files(root), files)
+
+    def test_fork_rejects_ssh_baseline_without_a_remote_source_checkout(self):
+        self.initialize(executionTarget={"destination": "fixture", "port": None, "python": "python3",
+                                         "workdir": "/fixture", "source_root": None})
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture):
+            self.approve_topic()
+            self.seal("plan")
+            self.seal("review")
+            self.measure()
+        self.assertFalse(self.run["canForkBaseline"])
+        dest, request = self.fork_target("no-source")
+        with self.assertRaisesRegex(ValueError, "remote source checkout"):
+            engine.operate(dest, "fork", request)
+        self.assertFalse(dest.exists())
+
+    def test_fork_read_budget_stops_at_plan_edges_and_frozen_facts(self):
+        self.frozen_source()
+        edge = self.pilot.store / "plan-head/origin/edge.json"
+        original = edge.read_bytes()
+        oversized = b"x" * (4 * 1024 * 1024 + 1)
+        edge.write_bytes(oversized)
+        with self.assertRaisesRegex(ValueError, "file exceeds read budget: edge.json"):
+            engine.operate(self.root, "compare-family", {"roots": []})
+        edge.write_bytes(original)
+        brief = self.root / "origin/facts/BRIEF.md"
+        brief.write_bytes(oversized)
+        with self.assertRaisesRegex(ValueError, "file exceeds read budget: BRIEF.md"):
+            engine.operate(self.root, "compare-family", {"roots": []})
+
+    def test_readonly_sqlite_gates_utf8_bytes_before_transfer_and_holds_a_reader_lock(self):
+        self.root.mkdir()
+        path = self.root / "workflow.sqlite"
+        connect = sqlite3.connect
+        with closing(connect(path, timeout=0)) as writer:
+            writer.execute(engine.WORKFLOW_TABLE)
+            writer.execute("INSERT INTO workflow VALUES (1,?)", (json.dumps({"stages": [], "data": "字" * 50},
+                                                                             ensure_ascii=False),))
+            writer.commit()
+            transferred = []
+
+            def opens_reader(*args, **kwargs):
+                db = connect(*args, **kwargs)
+
+                def utf8(raw):
+                    transferred.append(len(raw))
+                    return raw.decode()
+
+                db.text_factory = utf8
+                return db
+
+            budget = comparison.ReadBudget()
+            budget.remaining_bytes = 100
+            with patch.object(sqlite3, "connect", side_effect=opens_reader):
+                with self.assertRaisesRegex(ValueError, "workflow record exceeds read budget"):
+                    baseline_snapshot._read_sqlite_state_readonly(self.root, budget)
+            self.assertEqual(transferred, [5])
+
+            class ObservedConnection(sqlite3.Connection):
+                def execute(inner, statement, parameters=()):
+                    cursor = super().execute(statement, parameters)
+                    if statement.startswith("SELECT"):
+                        writer.execute("BEGIN IMMEDIATE")
+                        writer.execute("UPDATE workflow SET body='{}'")
+                        try:
+                            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                                writer.commit()
+                        finally:
+                            writer.rollback()
+                    return cursor
+
+            with patch.object(sqlite3, "connect", side_effect=lambda *a, **kw: connect(*a, factory=ObservedConnection, **kw)):
+                result = baseline_snapshot._read_sqlite_state_readonly(self.root, comparison.ReadBudget())
+            self.assertEqual(result["data"], "字" * 50)
+
+    def test_fcfs_off_graph_repair_budget_is_applied_before_reconciliation(self):
+        self.initialize(template="fcfs")
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        self.measure_fcfs()
+        state = self.state()
+        baseline, replication = (engine.latest(state, role) for role in ("baseline", "replication"))
+        receipt = engine.package(self.root, baseline) / "receipt.json"
+        record = engine.load(receipt)
+        record["technical_repair"] = {"stage": "prior-measurement"}
+        receipt.write_bytes(admission.encode(record))
+        rejected = self.pilot.control / "rejected/prior-measurement"
+        rejected.mkdir(parents=True)
+        (rejected / "files").mkdir()
+        (rejected / "decision.json").write_text("{}")
+        (rejected / "files/results.json").write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+        report = (self.root / "comparisons" / (replication["id"] + ".json")).read_bytes()
+        with self.assertRaisesRegex(ValueError, "file exceeds read budget: results.json"):
+            baseline_snapshot._verify_fcfs(self.root.resolve(), self.pilot.store, baseline["id"], replication["id"],
+                                           report, comparison.ReadBudget())
+
+    def test_interrupted_seal_authenticates_before_reusing_immutable_receipt(self):
+        self.frozen_source()
+        dest, req = self.fork_target("seal-variant")
+        self.enter_fork(dest, engine.operate(dest, "fork", req))
+        self.decide("develop")
+        row = self.start("design")
+        self.native.finish(self.pilot, row)
+        with patch("pilot.log_once", side_effect=RuntimeError("interrupted before admission")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.pilot.settle(row["id"])
+        marker = self.pilot.control / "admitted" / (row["id"] + ".json")
+        receipt = engine.package(dest, row) / "receipt.json"
+        raw = receipt.read_bytes()
+        receipt.write_bytes(raw + b" ")
+        with self.assertRaisesRegex(ValueError, "frozen with different bytes"):
+            self.pilot.settle(row["id"])
+        self.assertFalse(marker.exists())
+        receipt.write_bytes(raw)
+        self.assertEqual(self.pilot.settle(row["id"])["status"], "already_frozen")
+        self.assertEqual(engine.load(marker)["sha256"], digest(raw))
+
     def test_reference_guides_follow_the_frozen_stage_contract(self):
         self.initialize()
         self.approve_topic()
@@ -1665,6 +2262,21 @@ class CandidateWorkflow(unittest.TestCase):
         self.approve_topic()
         self.seal("plan")
         self.seal("review")
+        row = self.measure_fcfs()
+        entry = self.ledger()[-1]
+        self.assertEqual((entry["stage"], entry["kind"], entry["verdict"]), (row["id"], "baseline", "reconciled"))
+        self.assertEqual(entry["commit"], engine.load(BUNDLE / "experiments/fcfs/provenance.json")["commit"][:12])
+        if remote:
+            self.assertIn("cuda_visible_devices", entry["summary"])
+            report = engine.operate(self.root, "artifact", {"stageId": row["id"], "name": "baseline-comparison.md"})["text"]
+            self.assertIn("cuda_visible_devices", report)
+            spec = self.assignment(row)
+            self.assertNotIn("profile_enabled", spec)
+        else:
+            self.assertEqual(entry["summary"], "90 measured pairs per run. 3 large-queue positions met the template's benefit screen. "
+                             "Small-queue guards met: True. Maximum relative difference: 0.00%.")
+
+    def measure_fcfs(self):
         for kind in ("baseline", "replication"):
             row = self.start(kind)
             self.native.finish(self.pilot, row)
@@ -1701,18 +2313,7 @@ class CandidateWorkflow(unittest.TestCase):
                 item["sha256"] = digest((out / item["path"]).read_bytes())
             (out / "evidence.json").write_bytes(engine.encoded(manifest))
             self.advance()
-        entry = self.ledger()[-1]
-        self.assertEqual((entry["stage"], entry["kind"], entry["verdict"]), (row["id"], "baseline", "reconciled"))
-        self.assertEqual(entry["commit"], engine.load(BUNDLE / "experiments/fcfs/provenance.json")["commit"][:12])
-        if remote:
-            self.assertIn("cuda_visible_devices", entry["summary"])
-            report = engine.operate(self.root, "artifact", {"stageId": row["id"], "name": "baseline-comparison.md"})["text"]
-            self.assertIn("cuda_visible_devices", report)
-            spec = self.assignment(row)
-            self.assertNotIn("profile_enabled", spec)
-        else:
-            self.assertEqual(entry["summary"], "90 measured pairs per run. 3 large-queue positions met the template's benefit screen. "
-                             "Small-queue guards met: True. Maximum relative difference: 0.00%.")
+        return row
 
     def test_single_workflow_copy_and_optional_manifest_preserve_admission(self):
         self.initialize()
