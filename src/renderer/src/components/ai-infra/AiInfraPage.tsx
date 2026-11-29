@@ -9,7 +9,12 @@ import { useTranslate } from '@/i18n/use-translate'
 import { getKnownExecutionHostIdForWorktree } from '@/lib/workspace/ownership/worktree-runtime-owner'
 import { selectWorkspaceByHostTarget } from '@/store/workspaces/selection/workspace-host-target'
 import { hostWorktreeTarget } from '../../../../shared/worktree/host-qualified-identity'
-import type { AiInfraApi, AiInfraRun } from '../../../../shared/ai-infra/workflow'
+import {
+  AI_INFRA_MAX_FAMILY_RUNS,
+  type AiInfraApi,
+  type AiInfraFork,
+  type AiInfraRun
+} from '../../../../shared/ai-infra/workflow'
 import { AiInfraRunForm } from './AiInfraRunForm'
 import { AiInfraRunDetail } from './AiInfraRunDetail'
 import {
@@ -17,6 +22,7 @@ import {
   getEntryWorkspaceState,
   openClonedEntrySession,
   openFreshEntrySession,
+  submitEntryFork,
   useEntryWorkspaceState
 } from './ai-infra-entry-draft-store'
 
@@ -30,10 +36,10 @@ function errorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfraApi }) {
+export function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfraApi }) {
   const t = useTranslate()
-  const { draft, pendingCreate, lastCreatedRun } = useEntryWorkspaceState(workspaceId)
-  const submitting = pendingCreate !== null
+  const { draft, pendingCreate, pendingFork, lastCreatedRun } = useEntryWorkspaceState(workspaceId)
+  const submitting = pendingCreate !== null || pendingFork
   const [runs, setRuns] = useState<AiInfraRun[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [adoptedRun, setAdoptedRun] = useState<AiInfraRun | null>(null)
@@ -53,6 +59,16 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     ? 'new'
     : (runs.find((item) => item.id === selectedRunId)?.id ?? runs[0]?.id)
   const run = runs.find((item) => item.id === selection)
+  const parentRunId = run?.forkedFrom?.parentRunId ?? run?.staleForkSourceRunId
+  const parentRunExists = runs.some((item) => item.id === parentRunId)
+  const comparableFamilyRuns = run?.baselineFamilyKey
+    ? [
+        run,
+        ...runs.filter(
+          (item) => item.id !== run.id && item.baselineFamilyKey === run.baselineFamilyKey
+        )
+      ].slice(0, AI_INFRA_MAX_FAMILY_RUNS)
+    : []
   const adopt = useCallback((next: AiInfraRun) => {
     setRuns((current) => putRun(current, next))
   }, [])
@@ -70,10 +86,8 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     setReuse(null)
   }
   async function reuseRun(id: string) {
-    if (
-      getEntryWorkspaceState(workspaceId).pendingCreate ||
-      cloneRequestRef.current.selectedRunId !== id
-    ) {
+    const state = getEntryWorkspaceState(workspaceId)
+    if (state.pendingCreate || state.pendingFork || cloneRequestRef.current.selectedRunId !== id) {
       return
     }
     const request = ++cloneRequestRef.current.id
@@ -81,9 +95,9 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
       request === cloneRequestRef.current.id && cloneRequestRef.current.selectedRunId === id
     setReuse({ runId: id, phase: 'loading' })
     try {
-      const clone = await api.getRunDraft(id)
+      const clone = await api.getRunDraft(id, workspaceId)
       const entry = getEntryWorkspaceState(workspaceId)
-      if (isCurrent() && !entry.pendingCreate && !entry.draft) {
+      if (isCurrent() && !entry.pendingCreate && !entry.pendingFork && !entry.draft) {
         openClonedEntrySession(workspaceId, clone)
         setReuse(null)
         setError(null)
@@ -95,6 +109,10 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     }
   }
   const list = useCallback(async () => {
+    const state = getEntryWorkspaceState(workspaceId)
+    if (mutating.current || state.pendingFork) {
+      return
+    }
     const version = ++generation.current.version
     const createAtRequest = getEntryWorkspaceState(workspaceId).lastCreatedRun
     setLoading(true)
@@ -111,7 +129,13 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
           : latest
       )
       setError(null)
-      if (latest.length === 0 && !entry.draft && !entry.pendingCreate && !created) {
+      if (
+        latest.length === 0 &&
+        !entry.draft &&
+        !entry.pendingCreate &&
+        !entry.pendingFork &&
+        !created
+      ) {
         openFreshEntrySession(workspaceId, api)
       }
     } catch (reason) {
@@ -129,10 +153,10 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     return () => {
       ++request.version
     }
-  }, [list])
+  }, [list, pendingFork])
   const running = run?.status === 'running'
   useEffect(() => {
-    if (!runId || !running) {
+    if (!runId || !running || submitting || busy) {
       return
     }
     let stopped = false
@@ -140,7 +164,8 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     const refresh = async () => {
       const version = generation.current.version
       try {
-        if (!document.hidden && !mutating.current) {
+        const state = getEntryWorkspaceState(workspaceId)
+        if (!document.hidden && !mutating.current && !state.pendingCreate && !state.pendingFork) {
           const next = await api.get(runId)
           if (!stopped && version === generation.current.version) {
             adopt(next)
@@ -161,9 +186,10 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
       stopped = true
       clearTimeout(timer)
     }
-  }, [api, runId, running, adopt])
+  }, [api, runId, running, adopt, workspaceId, submitting, busy])
   async function act(operation: () => Promise<AiInfraRun>) {
-    if (mutating.current) {
+    const state = getEntryWorkspaceState(workspaceId)
+    if (mutating.current || state.pendingCreate || state.pendingFork) {
       return
     }
     mutating.current = true
@@ -185,6 +211,22 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
     if (version === generation.current.version) {
       setBusy(false)
     }
+  }
+  function fork(input: AiInfraFork) {
+    resetReuse()
+    setSelectedRunId(input.sourceRunId)
+    ++generation.current.version
+    return submitEntryFork(input, api)
+  }
+  function selectRun(id: string) {
+    const state = getEntryWorkspaceState(workspaceId)
+    if (state.pendingCreate || state.pendingFork) {
+      return
+    }
+    resetReuse()
+    discardEntryDraft(workspaceId)
+    setSelectedRunId(id)
+    setError(null)
   }
   return (
     <div className="space-y-5">
@@ -242,15 +284,7 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
                 'flex min-w-0 gap-3 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:outline-ring',
                 selection === item.id && 'bg-accent'
               )}
-              onClick={() => {
-                if (getEntryWorkspaceState(workspaceId).pendingCreate) {
-                  return
-                }
-                resetReuse()
-                discardEntryDraft(workspaceId)
-                setSelectedRunId(item.id)
-                setError(null)
-              }}
+              onClick={() => selectRun(item.id)}
             >
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate">{item.goal}</span>
@@ -275,6 +309,12 @@ function WorkspaceRuns({ workspaceId, api }: { workspaceId: string; api: AiInfra
           <AiInfraRunDetail
             key={run.id}
             run={run}
+            api={api}
+            parentRunExists={parentRunExists}
+            comparableFamilyRuns={comparableFamilyRuns}
+            onFork={fork}
+            onRefresh={() => void list()}
+            onSelectRun={selectRun}
             busy={busy || loading || submitting}
             reusing={reuse?.runId === run.id && reuse.phase === 'loading'}
             reuseError={

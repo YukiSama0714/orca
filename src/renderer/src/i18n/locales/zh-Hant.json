@@ -1,5 +1,20 @@
 {
   "aiInfra": {
+    "fork": {
+      "title": "從基準分支",
+      "description": "沿用這份已凍結的基準及其核准準則，從 G2 開始新的執行。",
+      "baseline": "已凍結的基準",
+      "error": "無法從基準分支。{{detail}}",
+      "submit": "建立分支執行",
+      "working": "正在建立分支執行…",
+      "lineage": "這次執行的基準沿用<sourceRun>來源執行</sourceRun>。",
+      "refreshRuns": "重新整理執行清單",
+      "backToSource": "返回來源執行"
+    },
+    "imported": "已匯入",
+    "familyComparison": "基準系列比較",
+    "familyEntries": "系列中有 {{count}} 項",
+    "compareFamily": "比較系列（{{count}}）",
     "amendCriteria": "修訂驗收口徑",
     "alsoAmendCriteria": "同時修訂驗收口徑",
     "amendmentReason": "修訂驗收口徑的理由",
@@ -126,6 +141,7 @@
     "viewVerificationStage": "跳至候選驗證階段",
     "workdir": "遠端工作目錄",
     "phase": {
+      "stale_snapshot": "基準已變更",
       "research_codebase": "原始碼調研",
       "research_external": "外部調研",
       "meta_review": "工作區經驗",

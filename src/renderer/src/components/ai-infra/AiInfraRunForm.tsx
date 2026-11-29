@@ -9,12 +9,10 @@ import { useAppStore } from '@/store'
 import type { AiInfraApi, AiInfraPreflight } from '../../../../shared/ai-infra/workflow'
 import { AiInfraPreflightBanner } from './AiInfraPreflightBanner'
 import { AiInfraSelect } from './AiInfraSelect'
+import { entryDirtyFields, entrySshInput, type EntryInput } from './ai-infra-entry-fields'
 import { getAiInfraDesktop } from './ai-infra-desktop'
 import {
   type AiInfraEntryDraftSession,
-  type EntryInput,
-  entryDirtyFields,
-  entrySshInput,
   setEntryTarget,
   submitEntryCreate,
   updateEntryInput,

@@ -1,5 +1,20 @@
 {
   "aiInfra": {
+    "fork": {
+      "title": "从基线派生",
+      "description": "沿用此冻结基线及其已批准的标准，从 G2 开始一次新运行。",
+      "baseline": "冻结基线",
+      "error": "无法从基线派生。{{detail}}",
+      "submit": "创建派生运行",
+      "working": "正在创建派生运行…",
+      "lineage": "本次运行的基线继承自<sourceRun>源运行</sourceRun>。",
+      "refreshRuns": "刷新运行列表",
+      "backToSource": "返回源运行"
+    },
+    "imported": "已导入",
+    "familyComparison": "基线系列对比",
+    "familyEntries": "系列中有 {{count}} 项",
+    "compareFamily": "对比系列（{{count}}）",
     "amendCriteria": "修订验收口径",
     "alsoAmendCriteria": "同时修订验收口径",
     "amendmentReason": "修订验收口径的理由",
@@ -126,6 +141,7 @@
     "viewVerificationStage": "跳转到候选验证阶段",
     "workdir": "远端工作目录",
     "phase": {
+      "stale_snapshot": "基线已变更",
       "research_codebase": "源码调研",
       "research_external": "外部调研",
       "meta_review": "工作区经验",

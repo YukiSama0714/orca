@@ -2,26 +2,20 @@ import { useCallback, useSyncExternalStore } from 'react'
 import type {
   AiInfraApi,
   AiInfraCreate,
+  AiInfraFork,
   AiInfraRun,
   AiInfraRunDefaults,
-  AiInfraRunDraft,
-  AiInfraSsh
+  AiInfraRunDraft
 } from '../../../../shared/ai-infra/workflow'
 
-type DefaultField = 'template' | 'designRoute' | 'opusProvider' | 'skipFacts' | 'ssh'
-type EntryFields = Pick<AiInfraRunDefaults, 'template' | 'designRoute' | 'opusProvider'> & {
-  goal: string
-  notes: string
-  skipFacts: boolean
-  target: string
-  host: string
-  port: string
-  workdir: string
-  python: string
-  sourceRoot: string
-  fallbackForSavedId?: string
-  savedTargetFallbackNotice: boolean
-}
+import {
+  entryDirtyFields,
+  sshFields,
+  type DefaultField,
+  type EntryFields,
+  type EntryInput
+} from './ai-infra-entry-fields'
+
 export type AiInfraEntryDraftSession = EntryFields & {
   sessionId: number
   origin: 'fresh' | 'cloned'
@@ -31,6 +25,7 @@ export type AiInfraEntryDraftSession = EntryFields & {
 type AiInfraEntryWorkspaceState = {
   draft: AiInfraEntryDraftSession | null
   pendingCreate: { sessionId: number; promise: Promise<AiInfraRun> } | null
+  pendingFork: boolean
   lastCreatedRun: AiInfraRun | null
   createError: string
 }
@@ -38,6 +33,7 @@ type AiInfraEntryWorkspaceState = {
 const emptyState: AiInfraEntryWorkspaceState = {
   draft: null,
   pendingCreate: null,
+  pendingFork: false,
   lastCreatedRun: null,
   createError: ''
 }
@@ -73,35 +69,6 @@ export function useEntryWorkspaceState(workspaceId: string): AiInfraEntryWorkspa
   return useSyncExternalStore(subscribe, snapshot)
 }
 
-function sshFields(ssh?: AiInfraRunDefaults['ssh']) {
-  return {
-    target: ssh?.savedId ? `saved:${ssh.savedId}` : ssh ? 'ssh' : 'local',
-    host: ssh?.host ?? '',
-    port: ssh?.port?.toString() ?? '',
-    workdir: ssh?.workdir ?? '',
-    python: ssh?.python ?? '',
-    sourceRoot: ssh?.sourceRoot ?? '',
-    fallbackForSavedId: ssh?.savedId,
-    savedTargetFallbackNotice: false
-  }
-}
-
-export const entryDirtyFields = {
-  goal: undefined,
-  notes: undefined,
-  template: 'template',
-  designRoute: 'designRoute',
-  opusProvider: 'opusProvider',
-  skipFacts: 'skipFacts',
-  host: 'ssh',
-  port: 'ssh',
-  workdir: 'ssh',
-  python: 'ssh',
-  sourceRoot: 'ssh'
-} satisfies Partial<Record<keyof EntryFields, DefaultField | undefined>>
-
-export type EntryInput = keyof typeof entryDirtyFields
-
 export function updateEntryInput<K extends EntryInput>(
   workspaceId: string,
   sessionId: number,
@@ -111,26 +78,9 @@ export function updateEntryInput<K extends EntryInput>(
   updateEntryDraft(workspaceId, sessionId, { [field]: value }, entryDirtyFields[field])
 }
 
-export function entrySshInput(
-  draft: AiInfraEntryDraftSession,
-  savedId?: string
-): AiInfraSsh | undefined {
-  if (draft.target === 'local') {
-    return
-  }
-  return {
-    host: savedId ? '' : draft.host.trim(),
-    savedId,
-    port: !savedId && draft.port ? Number(draft.port) : undefined,
-    workdir: draft.workdir.trim(),
-    python: draft.python.trim() || undefined,
-    sourceRoot: draft.sourceRoot.trim() || undefined
-  }
-}
-
 export function openFreshEntrySession(workspaceId: string, api?: AiInfraApi): void {
   const state = getEntryWorkspaceState(workspaceId)
-  if (state.draft || state.pendingCreate) {
+  if (state.draft || state.pendingCreate || state.pendingFork) {
     return
   }
   const sessionId = ++nextSessionId
@@ -188,7 +138,7 @@ async function loadEntryDefaults(workspaceId: string, sessionId: number, api: Ai
 
 export function openClonedEntrySession(workspaceId: string, clone: AiInfraRunDraft): void {
   const state = getEntryWorkspaceState(workspaceId)
-  if (state.pendingCreate) {
+  if (state.pendingCreate || state.pendingFork) {
     return
   }
   publish(workspaceId, {
@@ -218,7 +168,7 @@ function updateEntryDraft(
 ): void {
   const state = getEntryWorkspaceState(workspaceId)
   const { draft } = state
-  if (state.pendingCreate || draft?.sessionId !== sessionId) {
+  if (state.pendingCreate || state.pendingFork || draft?.sessionId !== sessionId) {
     return
   }
   publish(workspaceId, {
@@ -258,6 +208,9 @@ export function setEntryTarget(
 
 export function discardEntryDraft(workspaceId: string, afterPending = false): void {
   const state = getEntryWorkspaceState(workspaceId)
+  if (state.pendingFork) {
+    return
+  }
   if (state.pendingCreate) {
     if (afterPending) {
       const { sessionId, promise } = state.pendingCreate
@@ -282,7 +235,7 @@ export function submitEntryCreate(
   api: AiInfraApi
 ): void {
   const state = getEntryWorkspaceState(workspaceId)
-  if (state.pendingCreate || state.draft?.sessionId !== sessionId) {
+  if (state.pendingCreate || state.pendingFork || state.draft?.sessionId !== sessionId) {
     return
   }
   const promise = Promise.resolve()
@@ -312,4 +265,25 @@ export function submitEntryCreate(
     )
   publish(workspaceId, { ...state, pendingCreate: { sessionId, promise }, createError: '' })
   void promise.catch(() => {})
+}
+
+export async function submitEntryFork(input: AiInfraFork, api: AiInfraApi): Promise<AiInfraRun> {
+  const { workspaceId } = input
+  const state = getEntryWorkspaceState(workspaceId)
+  if (state.draft || state.pendingCreate || state.pendingFork) {
+    throw new Error('A run setup is already in progress.')
+  }
+  publish(workspaceId, { ...state, pendingFork: true })
+  try {
+    const run = await api.fork(input)
+    publish(workspaceId, {
+      ...getEntryWorkspaceState(workspaceId),
+      pendingFork: false,
+      lastCreatedRun: run
+    })
+    return run
+  } catch (error) {
+    publish(workspaceId, { ...getEntryWorkspaceState(workspaceId), pendingFork: false })
+    throw error
+  }
 }

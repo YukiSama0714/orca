@@ -110,6 +110,9 @@ export function AiInfraTaskContext({ runId, stage }: { runId: string; stage: AiI
   const t = useTranslate()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState<string | null>(null)
+  if (stage.imported) {
+    return null
+  }
   const available =
     stage.chatVisibility === 'isolated'
       ? stage.status === 'sealed'

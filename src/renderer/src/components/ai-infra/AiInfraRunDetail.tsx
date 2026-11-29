@@ -1,11 +1,18 @@
 import { workflowLabel } from './ai-infra-label'
 import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import { useEffect, useRef, useState } from 'react'
-import { FileText, Pause, Play } from 'lucide-react'
+import { Trans } from 'react-i18next'
+import { FileText, GitCompare, Pause, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useTranslate } from '@/i18n/use-translate'
-import type { AiInfraDecision, AiInfraRun } from '../../../../shared/ai-infra/workflow'
+import { i18n } from '@/i18n/i18n'
+import type {
+  AiInfraApi,
+  AiInfraDecision,
+  AiInfraFork,
+  AiInfraRun
+} from '../../../../shared/ai-infra/workflow'
 import { AiInfraStageChat } from './AiInfraStageChat'
 import { AiInfraTaskContext } from './AiInfraTaskContext'
 import { AiInfraDecisionForm } from './AiInfraDecisionForm'
@@ -13,12 +20,21 @@ import { AiInfraFactsDiscussion } from './AiInfraFactsDiscussion'
 import { AiInfraDecisionHistory } from './AiInfraDecisionHistory'
 import { AiInfraStageWait } from './AiInfraStageWait'
 import { AiInfraRunProgress, aiInfraStageAnchor } from './AiInfraRunProgress'
+import { AiInfraForkDialog } from './AiInfraForkDialog'
 
 const experimentLedgerName = 'experiments.tsv'
+const variantComparisonName = 'variant-comparison.md'
+const noFamilyRuns: readonly AiInfraRun[] = []
 
 export function AiInfraRunDetail({
   run,
   busy,
+  api,
+  parentRunExists = false,
+  comparableFamilyRuns = noFamilyRuns,
+  onFork,
+  onRefresh,
+  onSelectRun,
   reusing,
   reuseError,
   onReuse,
@@ -30,6 +46,12 @@ export function AiInfraRunDetail({
 }: {
   run: AiInfraRun
   busy: boolean
+  api?: AiInfraApi
+  parentRunExists?: boolean
+  comparableFamilyRuns?: readonly AiInfraRun[]
+  onFork?: (input: AiInfraFork) => Promise<AiInfraRun>
+  onRefresh?: () => void
+  onSelectRun?: (id: string) => void
   reusing?: boolean
   reuseError?: string
   onReuse: () => void
@@ -44,21 +66,21 @@ export function AiInfraRunDetail({
     null
   )
   const request = useRef(0)
+  const bridge = api ?? getAiInfraDesktop()
+  const parentRunId = run.forkedFrom?.parentRunId
+  const staleSource = run.errorCode === 'stale_fork_source'
+  const staleSourceId = run.staleForkSourceRunId
   useEffect(
     () => () => {
       ++request.current
     },
-    []
+    [run.id]
   )
-  const open = async (stageId: string, name: string) => {
-    const api = getAiInfraDesktop()
-    if (!api) {
-      return
-    }
+  const open = async (name: string, load: () => Promise<string>) => {
     const current = ++request.current
     setPreview({ name })
     try {
-      const body = await api.readArtifact(run.id, stageId, name)
+      const body = await load()
       if (current === request.current) {
         setPreview({ name, body })
       }
@@ -66,6 +88,23 @@ export function AiInfraRunDetail({
       if (current === request.current) {
         setPreview({ name, error: error instanceof Error ? error.message : String(error) })
       }
+    }
+  }
+  function openArtifact(stageId: string, name: string) {
+    if (bridge) {
+      void open(name, () => bridge.readArtifact(run.id, stageId, name))
+    }
+  }
+  function openFamilyComparison() {
+    if (bridge) {
+      void open(t('aiInfra.familyComparison', 'Baseline family comparison'), async () => {
+        const comparison = await bridge.compareFamily({
+          workspaceId: run.workspaceId,
+          primaryRunId: run.id,
+          runIds: comparableFamilyRuns.map((item) => item.id)
+        })
+        return comparison.text
+      })
     }
   }
   return (
@@ -81,21 +120,96 @@ export function AiInfraRunDetail({
         <p className="break-all font-mono text-xs text-muted-foreground">
           {run.id} · {run.location}
         </p>
+        {parentRunId && (
+          <p className="break-words text-sm text-muted-foreground">
+            <Trans
+              i18n={i18n}
+              defaults={t(
+                'aiInfra.fork.lineage',
+                'This run inherited its baseline from <sourceRun>the source run</sourceRun>.'
+              )}
+              components={{
+                sourceRun:
+                  parentRunExists && onSelectRun ? (
+                    <Button
+                      variant="link"
+                      size="inlineInherit"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onSelectRun(parentRunId)}
+                    />
+                  ) : (
+                    <span title={parentRunId} />
+                  )
+              }}
+            />
+          </p>
+        )}
         <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            type="button"
-            disabled={busy || reusing}
-            onClick={onReuse}
-          >
-            {t('aiInfra.reuseSetup', 'Reuse setup')}
-          </Button>
+          {!staleSource && (
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              disabled={busy || reusing}
+              onClick={onReuse}
+            >
+              {t('aiInfra.reuseSetup', 'Reuse setup')}
+            </Button>
+          )}
+          {!staleSource && onFork && (
+            <AiInfraForkDialog
+              run={run}
+              api={bridge}
+              busy={busy || Boolean(reusing)}
+              onFork={onFork}
+            />
+          )}
+          {staleSource && onRefresh && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onRefresh}>
+              {t('aiInfra.fork.refreshRuns', 'Refresh runs')}
+            </Button>
+          )}
+          {staleSource && staleSourceId && parentRunExists && onSelectRun && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => onSelectRun(staleSourceId)}
+            >
+              {t('aiInfra.fork.backToSource', 'Back to source run')}
+            </Button>
+          )}
+          {run.hasVariantComparison && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openArtifact('__run__', variantComparisonName)}
+            >
+              <FileText />
+              {variantComparisonName}
+            </Button>
+          )}
+          {comparableFamilyRuns.length > 1 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={openFamilyComparison}
+              title={t('aiInfra.familyEntries', '{{count}} family entries', {
+                count: comparableFamilyRuns.length
+              })}
+            >
+              <GitCompare />
+              {t('aiInfra.compareFamily', 'Compare family ({{count}})', {
+                count: comparableFamilyRuns.length
+              })}
+            </Button>
+          )}
           {run.hasExperimentLedger && (
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void open('__run__', experimentLedgerName)}
+              onClick={() => openArtifact('__run__', experimentLedgerName)}
             >
               <FileText />
               {experimentLedgerName}
@@ -125,7 +239,7 @@ export function AiInfraRunDetail({
           </p>
         )}
       </header>
-      <AiInfraRunProgress run={run} />
+      {!staleSource && <AiInfraRunProgress run={run} />}
       {run.error && (
         <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">
           {run.error}
@@ -148,56 +262,63 @@ export function AiInfraRunDetail({
           />
         ))}
       <AiInfraDecisionHistory decisions={run.decisions} />
-      {run.status === 'blocked' && !run.gate && (
+      {run.status === 'blocked' && !run.gate && !staleSource && (
         <Button variant="outline" size="sm" disabled={busy} onClick={onAdvance}>
           {t('aiInfra.retry', 'Retry this stage')}
         </Button>
       )}
-      <section aria-label={t('aiInfra.stages', 'Stages and evidence')}>
-        <h3 className="mb-2 text-sm font-semibold">{t('aiInfra.stages', 'Stages and evidence')}</h3>
-        <ol className="divide-y divide-border border-y border-border">
-          {run.stages.map((stage) => (
-            <li
-              key={stage.id}
-              id={aiInfraStageAnchor(stage.id)}
-              tabIndex={-1}
-              className="space-y-2 py-3"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-xs text-muted-foreground">{stage.id}</span>
-                <span className="font-medium">{workflowLabel(t, stage.role)}</span>
-                <span className="ml-auto text-xs">{workflowLabel(t, stage.status)}</span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>
-                  {t('aiInfra.dispatchedModel', 'Requested model')} ·{' '}
-                  {stage.provider === 'claude' && stage.model === 'opus'
-                    ? t('aiInfra.claude', 'Claude Code · opus')
-                    : [stage.provider, stage.model].filter(Boolean).join(' · ')}
-                </span>
-                <AiInfraStageChat runId={run.id} stage={stage} workspaceId={run.workspaceId} />
-                <AiInfraTaskContext runId={run.id} stage={stage} />
-              </div>
-              {stage.wait && <AiInfraStageWait wait={stage.wait} />}
-              {stage.artifacts.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {stage.artifacts.map((name) => (
-                    <Button
-                      key={name}
-                      variant="outline"
-                      size="xs"
-                      onClick={() => void open(stage.id, name)}
-                    >
-                      <FileText />
-                      {name}
-                    </Button>
-                  ))}
+      {!staleSource && (
+        <section aria-label={t('aiInfra.stages', 'Stages and evidence')}>
+          <h3 className="mb-2 text-sm font-semibold">
+            {t('aiInfra.stages', 'Stages and evidence')}
+          </h3>
+          <ol className="divide-y divide-border border-y border-border">
+            {run.stages.map((stage) => (
+              <li
+                key={stage.id}
+                id={aiInfraStageAnchor(stage.id)}
+                tabIndex={-1}
+                className="space-y-2 py-3"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-muted-foreground">{stage.id}</span>
+                  <span className="font-medium">{workflowLabel(t, stage.role)}</span>
+                  {stage.imported && (
+                    <Badge variant="outline">{t('aiInfra.imported', 'Imported')}</Badge>
+                  )}
+                  <span className="ml-auto text-xs">{workflowLabel(t, stage.status)}</span>
                 </div>
-              )}
-            </li>
-          ))}
-        </ol>
-      </section>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                  <span>
+                    {t('aiInfra.dispatchedModel', 'Requested model')} ·{' '}
+                    {stage.provider === 'claude' && stage.model === 'opus'
+                      ? t('aiInfra.claude', 'Claude Code · opus')
+                      : [stage.provider, stage.model].filter(Boolean).join(' · ')}
+                  </span>
+                  <AiInfraStageChat runId={run.id} stage={stage} workspaceId={run.workspaceId} />
+                  <AiInfraTaskContext runId={run.id} stage={stage} />
+                </div>
+                {stage.wait && <AiInfraStageWait wait={stage.wait} />}
+                {stage.artifacts.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {stage.artifacts.map((name) => (
+                      <Button
+                        key={name}
+                        variant="outline"
+                        size="xs"
+                        onClick={() => openArtifact(stage.id, name)}
+                      >
+                        <FileText />
+                        {name}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
       {preview && (
         <section className="space-y-2 rounded-lg border border-border p-4">
           <div className="flex items-center justify-between gap-3">

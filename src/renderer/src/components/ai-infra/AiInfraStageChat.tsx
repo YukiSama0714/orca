@@ -143,6 +143,9 @@ export function AiInfraStageChat({
 }) {
   const t = useTranslate()
   const [open, setOpen] = useState(false)
+  if (stage.imported) {
+    return null
+  }
   if (stage.chatVisibility === 'awaiting_pair') {
     return <span>{t('aiInfra.chatSealed', 'Chat is available after both drafts are sealed.')}</span>
   }

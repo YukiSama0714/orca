@@ -1,5 +1,20 @@
 {
   "aiInfra": {
+    "fork": {
+      "title": "Fork from baseline",
+      "description": "Start a new run at G2 with this frozen baseline and its approved criteria.",
+      "baseline": "Frozen baseline",
+      "error": "Could not fork the baseline. {{detail}}",
+      "submit": "Create fork",
+      "working": "Creating fork…",
+      "lineage": "This run inherited its baseline from <sourceRun>the source run</sourceRun>.",
+      "refreshRuns": "Refresh runs",
+      "backToSource": "Back to source run"
+    },
+    "imported": "Imported",
+    "familyComparison": "Baseline family comparison",
+    "familyEntries": "{{count}} family entries",
+    "compareFamily": "Compare family ({{count}})",
     "amendCriteria": "Amend criteria",
     "alsoAmendCriteria": "Also amend acceptance criteria",
     "amendmentReason": "Reason for amending the criteria",
@@ -126,6 +141,7 @@
     "viewVerificationStage": "Go to verification stage",
     "workdir": "Remote working directory",
     "phase": {
+      "stale_snapshot": "Stale baseline",
       "research_codebase": "Codebase research",
       "research_external": "External research",
       "meta_review": "Workspace lessons",

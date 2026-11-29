@@ -1,4 +1,4 @@
-import { Check, Circle, CircleDot, Minus, Square } from 'lucide-react'
+import { Check, Circle, CircleDot, GitFork, Minus, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslate, type Translate } from '@/i18n/use-translate'
 import { cn } from '@/lib/class-names'
@@ -101,7 +101,9 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
     G3: t('aiInfra.progress.g3', 'G3 · Acceptance')
   }
   const current = currentMilestone(run)
-  const hasFacts = run.phase === 'initialize' || run.stages.some((stage) => stage.role === 'facts')
+  const hasFacts =
+    (!run.forkedFrom && run.phase === 'initialize') ||
+    run.stages.some((stage) => stage.role === 'facts')
   const route = milestones.filter((key) => key !== 'facts' || hasFacts)
   const endedEarly = run.status === 'stopped' || run.status === 'archived'
   const index = current ? route.indexOf(current) : -1
@@ -125,7 +127,10 @@ export function AiInfraRunProgress({ run }: { run: AiInfraRun }) {
           const here = !completed && i === index
           let Icon = Circle
           let status = t('aiInfra.progress.upcoming', 'Upcoming')
-          if (completed) {
+          if (run.forkedFrom && i < route.indexOf('G2')) {
+            Icon = GitFork
+            status = t('aiInfra.imported', 'Imported')
+          } else if (completed) {
             Icon = Check
             status = workflowLabel(t, 'completed')
           } else if (here) {

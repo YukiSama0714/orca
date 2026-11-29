@@ -76,6 +76,7 @@
       "review_budget": "Another review round",
       "running": "Running",
       "sealed": "Sealed",
+      "stale_snapshot": "Stale baseline",
       "stop": "Stopped",
       "stopped": "Stopped",
       "supplement": "Additional evidence"

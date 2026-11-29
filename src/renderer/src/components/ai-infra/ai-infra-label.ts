@@ -36,6 +36,7 @@ const workflowLabels: Record<string, string> = {
   rejected: 'Returned',
   awaiting_decision: 'Awaiting your decision',
   blocked: 'Blocked',
+  stale_snapshot: 'Stale baseline',
   completed: 'Completed',
   archived: 'Archived',
   stopped: 'Stopped',
