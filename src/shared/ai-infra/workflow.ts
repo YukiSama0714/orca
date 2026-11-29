@@ -1,5 +1,20 @@
 import { z } from 'zod'
 import { lazyZodSchema } from '../schema/lazy-zod-schema'
+import {
+  PAIRED_CI_MIN_PAIRS,
+  aiInfraQualityFloor,
+  aiInfraStructuredGate,
+  type AiInfraQualityFloor,
+  type AiInfraStructuredGate
+} from './workflow-structured-gate'
+
+export {
+  PAIRED_CI_MIN_PAIRS,
+  aiInfraQualityFloor,
+  aiInfraStructuredGate,
+  type AiInfraQualityFloor,
+  type AiInfraStructuredGate
+}
 
 export const aiInfraSsh = lazyZodSchema(() =>
   z.strictObject({
@@ -114,6 +129,7 @@ export const aiInfraDecision = lazyZodSchema(() =>
     decision: z.string().min(1).max(100),
     note: z.string().max(24000).optional(),
     criteria: z.string().max(24000).optional(),
+    structuredGate: aiInfraStructuredGate.optional(),
     repository: z.string().max(8192).optional(),
     commit: z
       .string()
@@ -168,6 +184,8 @@ export const aiInfraRun = lazyZodSchema(() =>
     error: z.string().optional(),
     errorCode: z.enum(['stale_fork_source']).optional(),
     staleForkSourceRunId: z.uuid().optional(),
+    recoveryRequired: z.boolean().optional(),
+    recoveryReason: z.string().optional(),
     canForkBaseline: z.boolean().optional(),
     hasVariantComparison: z.boolean().optional(),
     baselineFamilyKey: z.string().optional(),
@@ -201,6 +219,7 @@ export const aiInfraRun = lazyZodSchema(() =>
           decision: z.string(),
           note: z.string(),
           criteria: z.string().optional(),
+          structuredGate: aiInfraStructuredGate.optional(),
           commit: z.string().optional(),
           at: z.string().optional(),
           subjects: z.record(z.string(), z.string())

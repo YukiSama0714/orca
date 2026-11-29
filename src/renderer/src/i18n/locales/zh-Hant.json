@@ -175,6 +175,7 @@
       "sealed": "已封存",
       "rejected": "已退回",
       "awaiting_decision": "等待你決定",
+      "recovery_required": "需要復原",
       "blocked": "遇到阻礙",
       "completed": "已完成",
       "archived": "已封存",
@@ -258,6 +259,36 @@
         "unsupportedPlatform": "嚴格隔離須由 POSIX 平台協調執行。",
         "validationFailed": "本機驗證程式未能完成檢查。"
       }
+    },
+    "structuredGate": {
+      "toggle": "新增結構化數值門檻（選填）",
+      "hint": "在文字驗收標準之外，凍結目標指標、提升門檻、判定規則及選填品質底線。",
+      "metricKey": "主指標鍵",
+      "unit": "單位",
+      "direction": "最佳化方向",
+      "minimize": "越小越好（最小化）",
+      "maximize": "越大越好（最大化）",
+      "minImprovementPct": "最小提升幅度 (%)",
+      "improvementError": "請輸入大於 0 的有限數值。",
+      "decisionRule": "判定規則",
+      "pairedCi": "配對 95% 信賴區間 (AB/BA)",
+      "point": "點估計",
+      "minPairs": "最小配對數",
+      "minPairsOptional": "最小配對數（選填）",
+      "pairedMinPairsError": "配對 95% 信賴區間要求至少 6 組整數配對。",
+      "pointMinPairsError": "請輸入正整數。",
+      "pairedMinPairsHint": "預設至少 6 組配對，用於雙尾 95% 順序統計量信賴區間。",
+      "qualityFloorTitle": "品質底線（選填）",
+      "qualityMetric": "品質指標",
+      "qualityMinValue": "最低值",
+      "qualityUnit": "單位（選填）",
+      "qualityFloorError": "請同時填寫品質指標鍵和有限最低值。",
+      "summaryLabel": "結構化門檻"
+    },
+    "recovery": {
+      "title": "需要復原",
+      "defaultReason": "此執行在上一次工作階段結束時仍處於活動狀態，重新啟動後未自動重新拉起。請先檢視階段狀態再恢復。",
+      "resume": "復原並繼續"
     }
   },
   "agentLaunch": {

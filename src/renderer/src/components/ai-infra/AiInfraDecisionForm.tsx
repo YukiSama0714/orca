@@ -10,6 +10,11 @@ import { useTranslate } from '@/i18n/use-translate'
 import type { AiInfraDecision, AiInfraRun } from '../../../../shared/ai-infra/workflow'
 import { revealStage } from './AiInfraRunProgress'
 import { AiInfraSelect } from './AiInfraSelect'
+import {
+  AiInfraStructuredGateFields,
+  initialStructuredGateDraft,
+  parseStructuredGateDraft
+} from './AiInfraStructuredGateFields'
 
 export function AiInfraDecisionForm({
   gate,
@@ -25,6 +30,7 @@ export function AiInfraDecisionForm({
   const [note, setNote] = useState('')
   const [amendCriteria, setAmendCriteria] = useState(false)
   const [criteria, setCriteria] = useState(gate.currentCriteria ?? '')
+  const [structuredGateDraft, setStructuredGateDraft] = useState(initialStructuredGateDraft)
   const [repository, setRepository] = useState('')
   const [commit, setCommit] = useState('')
   const [designRoute, setDesignRoute] = useState<AiInfraDecision['designRoute']>()
@@ -47,10 +53,12 @@ export function AiInfraDecisionForm({
   const recommendation = gate.recommendation
     ? (choices[gate.recommendation] ?? gate.recommendation)
     : undefined
+  const parsedStructuredGate = isApproval ? parseStructuredGateDraft(structuredGateDraft) : null
   const canSubmit =
     gate.choices.includes(decision) &&
     (!criteriaRequired || Boolean(criteria.trim())) &&
-    (!noteRequired || Boolean(note.trim()))
+    (!noteRequired || Boolean(note.trim())) &&
+    (!parsedStructuredGate || parsedStructuredGate.success)
   return (
     <form
       onSubmit={(e) => {
@@ -64,6 +72,7 @@ export function AiInfraDecisionForm({
           decision,
           note: note.trim() || undefined,
           criteria: criteriaRequired ? criteria.trim() : undefined,
+          structuredGate: parsedStructuredGate?.success ? parsedStructuredGate.data : undefined,
           repository: isDevelopment ? repository.trim() || undefined : undefined,
           commit: isDevelopment ? commit.trim() || undefined : undefined,
           designRoute: isApproval || isDevelopment ? designRoute : undefined
@@ -152,6 +161,12 @@ export function AiInfraDecisionForm({
             onChange={(e) => setCriteria(e.target.value)}
           />
         </div>
+      )}
+      {isApproval && (
+        <AiInfraStructuredGateFields
+          draft={structuredGateDraft}
+          onChange={setStructuredGateDraft}
+        />
       )}
       {isDevelopment && (
         <div className="grid gap-3 sm:grid-cols-2">
