@@ -1,6 +1,7 @@
 """Stage roles, dependencies, capabilities and model routing for the coordinator."""
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 
 ROLES = {
     "research": ("gemini", "research", {}, []),
@@ -131,9 +132,13 @@ LEGACY_CAPABILITIES = {
 }
 CAPABILITIES = sorted((*LEGACY_CAPABILITIES, 'baseline_analysis_followup', 'direct_g3_on_clean_pass',
                        'direct_scout_metrics', 'optional_text_evidence', 'single_workflow_copy',
-                       'reference_guides', 'review_proof_basis', 'experiment_ledger', 'arbiter_pick_graft'))
+                       'reference_guides', 'review_proof_basis', 'experiment_ledger', 'arbiter_pick_graft',
+                       'inference_engine_guardrails'))
 
-ALL_REFERENCES = ('benchmark-checklist.md', 'review-evidence-guide.md', 'arbiter-graft-guide.md')
+ENGINE_GUIDE = 'inference-engine-guide.md'
+ENGINE_GUIDE_STAGES = ('design', 'design_review', 'implementation', 'code_review', 'candidate_verification')
+ALL_REFERENCES = ('benchmark-checklist.md', 'review-evidence-guide.md', 'arbiter-graft-guide.md', ENGINE_GUIDE)
+PROFILE_FILES = ('remote-profile.json', 'remote-profile-execution.json')
 STAGE_REFERENCES = {
     'metrics': ('benchmark-checklist.md',),
     'plan': ('benchmark-checklist.md',),
@@ -146,6 +151,18 @@ STAGE_REFERENCES = {
     'deadlock_triage': ('review-evidence-guide.md',),
     'design_arbiter': ('arbiter-graft-guide.md',),
 }
+
+
+def profile_claim_names(out_dir, manifest_paths=()):
+    names = {name for name in manifest_paths if isinstance(name, str)
+             and PurePosixPath(name).parts == (name,)}
+    if not out_dir.is_symlink():
+        try:
+            with os.scandir(out_dir) as entries:
+                names.update(entry.name for entry in entries)
+        except OSError:
+            pass
+    return {name for name in names if name.casefold() in PROFILE_FILES}
 
 
 def has_capability(lock_data, name):

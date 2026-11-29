@@ -196,8 +196,14 @@ def check_measurement(root, items, spec, done):
     raw=json.loads((root/items["raw-results"]["path"]).read_bytes())
     need(isinstance(raw,dict) and raw.get("status")=="complete" and raw.get("mode")=="full",
          "measurement requires a completed full run")
+    check_unprofiled(spec, raw)
     expected={k:source[k] for k in ("run","task","dispatch")}
     need(raw.get("identity")==expected, "raw results identify a different measurement task")
+
+
+def check_unprofiled(spec, raw):
+    if spec.get("inference_engine_guardrails") is True:
+        need(isinstance(raw, dict) and raw.get("profiled") is not True, "formal measurement was profiled")
 
 
 def verify(root, items, files, spec, handoff, done):
@@ -213,6 +219,8 @@ def verify(root, items, files, spec, handoff, done):
             need(items["raw-results"]["sha256"]==files["results.json"], "raw-results differs from the assigned results.json")
         check_run_checksums(root,items,files)
         check_measurement(root,items,spec,done)
+    if spec["kind"] == "candidate_verification" and spec.get("inference_engine_guardrails") is True and "results.json" in files:
+        check_unprofiled(spec, json.loads((root/"results.json").read_bytes()))
     if spec['kind'] in ('review','design_review') and 'reviewer-smoke' in items:
         if "smoke-log.json" in spec["files"]:
             need(items["reviewer-smoke"]["sha256"]==files["smoke-log.json"], "reviewer-smoke differs from the assigned smoke-log.json")

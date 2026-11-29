@@ -42,6 +42,12 @@ def get_contract(job, target, identity, mode):
             raise ValueError("full execution is only available for original baseline and replication tasks")
         if not spec.get("parents", {}).get("approval", {}).get("sha256"):
             raise ValueError("formal execution requires an approved plan")
+    elif mode == "profile":
+        cap = spec.get("profile_max_seconds")
+        if not (kind == "baseline" and spec.get("profile_enabled") is True and spec.get("template") == "vllm"
+                and "technical_repair" not in spec and spec.get("parents", {}).get("approval", {}).get("sha256")
+                and type(cap) is int and 1 <= cap <= 600):
+            raise ValueError("profile execution requires an original SSH vllm baseline with an approved budget")
     elif mode != "smoke" or kind not in ("plan", "review", "design", "design_review"):
         raise ValueError("smoke execution requires an author or reviewer task")
     target_bytes = regular(job / "inputs/execution-target.json")
@@ -65,6 +71,10 @@ def get_contract(job, target, identity, mode):
                     target_sha256=digest(target_bytes), plan_sha256=plan_sha, bench_sha256=digest(bench),
                     facts_sha256=facts_sha,
                     source_root=target.get("source_root"))
+    if spec.get("inference_engine_guardrails") is True:
+        contract["guardrails"] = True
+    if mode == "profile":
+        contract["profile_timeout_seconds"] = cap
     files = {"bench.py": bench, **{"facts/" + name: data for name, data in facts.items()}}
     if kind in ("design", "design_review"):
         base = spec.get("source_base", "")
@@ -81,7 +91,22 @@ def get_contract(job, target, identity, mode):
     return contract, files
 
 
-def exchange(target, contract, action, files=None):
+def validate_reply_envelope(reply):
+    state = reply.get("state") if isinstance(reply, dict) else None
+    valid = state in ("absent", "pending", "busy", "complete", "failed", "invalid")
+    if state == "complete":
+        valid = isinstance(reply.get("receipt"), dict) and isinstance(reply.get("raw"), str)
+    elif state in ("failed", "invalid"):
+        valid = isinstance(reply.get("reason"), str) and bool(reply["reason"].strip())
+    elif state == "busy":
+        valid = reply.get("reason") is None or isinstance(reply["reason"], str)
+    elif state == "pending":
+        valid = reply.get("directory") is None or isinstance(reply["directory"], str)
+    if not valid:
+        raise RuntimeError(f"SSH exchange returned malformed reply envelope: {repr(state)[:100]}")
+
+
+def exchange(target, contract, action, files=None, *, raise_on_failed=True):
     program = regular(Path(__file__).with_name("remote_worker.py")).decode("utf-8")
     message = dict(program=program, action=action, contract=contract, workdir=target["workdir"])
     if files is not None:
@@ -96,8 +121,12 @@ def exchange(target, contract, action, files=None):
         error = run.stderr.decode(errors="replace").strip()[-3000:]
         raise RuntimeError("SSH exchange failed (%s): %s\nCollect using the same task and dispatch." %
                            (run.returncode, error))
-    reply = json.loads(run.stdout)
-    if reply.get("state") == "failed":
+    try:
+        reply = json.loads(run.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("SSH exchange returned malformed reply envelope: expected JSON") from exc
+    validate_reply_envelope(reply)
+    if raise_on_failed and reply["state"] == "failed":
         raise RuntimeError("remote experiment failed: " + str(reply.get("reason")))
     return reply
 
@@ -106,21 +135,54 @@ class RemotePending(RuntimeError):
     pass
 
 
+class RemoteFormalFailure(ValueError):
+    pass
+
+
+def validate_profile_result(obj, identity):
+    if (not isinstance(obj, dict) or obj.get("identity") != identity or obj.get("mode") != "profile"
+            or obj.get("status") != "complete"
+            or not all(isinstance(obj.get(k), str) and obj[k].strip()
+                       for k in ("profiled_component", "workload", "profiler", "timing_denominator"))
+            or not isinstance(obj.get("observations"), (dict, list)) or not obj["observations"]):
+        raise ValueError("remote profile does not contain a complete bound diagnostic result")
+
+
 def unpack(contract, reply):
-    state = reply.get("state")
+    validate_reply_envelope(reply)
+    state = reply["state"]
+    guarded = contract.get("guardrails") is True
+    formal = guarded and contract["mode"] == "full"
+    if state == "busy":
+        raise RemotePending("Remote workdir is busy with another experiment; retry with the same task and dispatch")
     if state == "pending":
         raise RemotePending("Remote measurement is still running; collect its original task and dispatch")
+    if formal and state in ("failed", "invalid"):
+        prefix = "failed: " if state == "failed" else "integrity failure: "
+        raise RemoteFormalFailure("remote formal experiment " + prefix + reply["reason"])
+    if guarded and contract["mode"] == "profile" and state == "invalid":
+        raise ValueError("remote profile integrity failure: " + reply["reason"])
     if state != "complete":
         raise RuntimeError("remote experiment is %s; collect the same task and dispatch (%s)" %
                            (state, reply.get("directory", "no completed experiment")))
-    receipt = reply["receipt"]
-    raw = base64.b64decode(reply["raw"], validate=True)
-    if (any(receipt.get(key) != value for key, value in contract.items()) or receipt["raw_sha256"] != digest(raw)
-            or receipt.get("exit_code") != 0 or not receipt.get("host") or not receipt.get("python")):
-        raise ValueError("remote receipt does not match the frozen experiment and result")
-    obj = json.loads(raw)
-    if obj.get("identity") != contract["identity"] or obj.get("mode") != contract["mode"] or obj.get("status") != "complete":
-        raise ValueError("returned raw record has a different measurement identity or status")
+    try:
+        receipt = reply["receipt"]
+        raw = base64.b64decode(reply["raw"], validate=True)
+        if (any(receipt.get(key) != value for key, value in contract.items()) or receipt.get("raw_sha256") != digest(raw)
+                or receipt.get("exit_code") != 0 or not receipt.get("host") or not receipt.get("python")):
+            raise ValueError("remote receipt does not match the frozen experiment and result")
+        obj = json.loads(raw)
+        if (not isinstance(obj, dict) or obj.get("identity") != contract["identity"]
+                or obj.get("mode") != contract["mode"] or obj.get("status") != "complete"):
+            raise ValueError("returned raw record has a different measurement identity or status")
+        if formal and obj.get("profiled") is True:
+            raise ValueError("formal measurement was profiled")
+        if guarded and contract["mode"] == "profile":
+            validate_profile_result(obj, contract["identity"])
+    except ValueError as exc:
+        if formal:
+            raise RemoteFormalFailure("remote formal experiment integrity failure: " + str(exc)) from exc
+        raise
     return raw, receipt
 
 
@@ -128,7 +190,17 @@ def fetch_result(job, target, identity, mode="full"):
     """Re-read remote bytes against trusted inputs without launching, creating or replacing anything."""
     target = validate_target(target)
     contract, _ = get_contract(Path(job), target, identity, mode)
-    return unpack(contract, exchange(target, contract, "collect"))
+    formal = contract.get("guardrails") is True and mode == "full"
+    return unpack(contract, exchange(target, contract, "collect", raise_on_failed=not formal))
+
+
+def collect_profile(job, target, identity):
+    target = validate_target(target)
+    contract, _ = get_contract(Path(job), target, identity, "profile")
+    reply = exchange(target, contract, "collect", raise_on_failed=False)
+    if reply["state"] in ("pending", "busy"):
+        raise RemotePending("Remote profile is still running or the workdir is busy")
+    return contract, reply
 
 
 def reserve_launch(out, contract):
@@ -162,14 +234,20 @@ def deliver(job, command, identity, mode, wait_seconds):
         if reply.get("state") == "absent":
             reply = exchange(target, contract, "start", files)
     deadline = time.monotonic() + wait_seconds
-    while reply.get("state") == "pending" and time.monotonic() < deadline:
+    while reply["state"] in ("pending", "busy") and time.monotonic() < deadline:
         time.sleep(max(0.0, min(2.0, deadline - time.monotonic())))
-        reply = exchange(target, contract, "collect")
+        if reply["state"] == "busy":
+            reply = exchange(target, contract, "start", files)
+        else:
+            reply = exchange(target, contract, "collect")
     raw, receipt = unpack(contract, reply)
     if mode == "full":
         immutable(out / "results.json", raw)
         immutable(out / "remote-execution.json", receipt_bytes(receipt))
         immutable(out / "SHA256SUMS", (digest(raw) + "  results.json\n").encode())
+    elif mode == "profile":
+        immutable(out / "remote-profile.json", raw)
+        immutable(out / "remote-profile-execution.json", receipt_bytes(receipt))
     else:
         immutable(out / "remote-smoke.json", raw)
         immutable(out / "remote-smoke-execution.json", receipt_bytes(receipt))
@@ -179,13 +257,14 @@ def deliver(job, command, identity, mode, wait_seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, default_mode in (("run", "full"), ("smoke", "smoke"), ("collect", "full")):
+    for name, default_mode, wait in (("run", "full", 3600), ("smoke", "smoke", 3600),
+                                     ("profile", "profile", 660), ("collect", "full", 0)):
         cmd = commands.add_parser(name)
         cmd.add_argument("--task", required=True)
         cmd.add_argument("--dispatch", required=True)
-        cmd.add_argument("--mode", choices=("full", "smoke") if name == "collect" else (default_mode,),
+        cmd.add_argument("--mode", choices=("full", "smoke", "profile") if name == "collect" else (default_mode,),
                          default=default_mode)
-        cmd.add_argument("--wait-seconds", type=float, default=0 if name == "collect" else 3600)
+        cmd.add_argument("--wait-seconds", type=float, default=wait)
     args = parser.parse_args()
     try:
         if not math.isfinite(args.wait_seconds) or args.wait_seconds < 0:

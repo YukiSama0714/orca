@@ -14,7 +14,7 @@ from materials import digest, immutable
 import review_verdict
 from stage_catalog import (
     BASELINE_KINDS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
-    SMOKE_AUTHORS, SMOKE_REVIEWERS, Rejected, remote_kind, require, research_dependencies,
+    PROFILE_FILES, SMOKE_AUTHORS, SMOKE_REVIEWERS, Rejected, profile_claim_names, remote_kind, require, research_dependencies,
     stage_parent_kinds,
 )
 
@@ -47,6 +47,43 @@ def safe_file(root, name):
         require(not node.is_symlink(), "symlink artifact: "+name)
     require(node.is_file(), "missing regular artifact: "+name)
     return node
+
+
+def sealed_handoff(store, ref):
+    stage = safe_file(store, "stages/" + identity(ref["stage"]) + "/receipt.json")
+    raw = stage.read_bytes()
+    require(digest(raw) == ref["sha256"], "sealed handoff receipt changed")
+    handoff = safe_file(stage.parent, "files/handoff.json").read_bytes()
+    require(digest(handoff) == json.loads(raw)["files"]["handoff.json"], "sealed handoff changed")
+    return json.loads(handoff)
+
+
+def validate_profile_budget(budget, criteria_ids):
+    keys = {"enabled", "max_seconds", "criterion_id"}
+    require(isinstance(budget, dict) and type(budget.get("enabled")) is bool and budget.keys() <= keys,
+            "invalid diagnostic profile budget")
+    if budget["enabled"]:
+        cap = budget.get("max_seconds")
+        require(budget.keys() == keys and type(cap) is int and 1 <= cap <= 600
+                and budget["criterion_id"] in criteria_ids, "profile budget requires a frozen criterion and cap of 1–600 seconds")
+
+
+def profile_proof(store, spec, files, original):
+    from remote_experiment import receipt_bytes
+
+    checkpoint = read(safe_file(store, "remote-verifications/" + spec["stage"] + ".profile.json"))
+    proof = checkpoint["receipt"]
+    expected_id = {k: original[k] for k in ("run", "task", "dispatch")}
+    require(checkpoint["assignment_sha256"] == digest(encode(spec))
+            and proof.get("mode") == "profile" and proof.get("guardrails") is True
+            and proof.get("identity") == expected_id and proof.get("kind") == spec["kind"]
+            and proof.get("target_sha256") == spec["execution_target_sha256"]
+            and proof.get("bench_sha256") == spec["execution_bench_sha256"]
+            and proof.get("profile_timeout_seconds") == spec["profile_max_seconds"]
+            and proof.get("raw_sha256") == files[PROFILE_FILES[0]]
+            and checkpoint["receipt_sha256"] == files[PROFILE_FILES[1]] == digest(receipt_bytes(proof)),
+            "profile evidence differs from independently collected bytes or assignment")
+    return proof
 
 
 def publish(temp, target):
@@ -223,7 +260,7 @@ def freeze(store, spec, work, done, *, stage_validator=None):
     require({"report.md","handoff.json"} <= set(names),"report.md and handoff.json must be declared")
     with tempfile.TemporaryDirectory(dir=store/"stages",prefix=".freeze-") as tmp:
         new=Path(tmp)/"package"
-        new.mkdir()
+        (new/"files").mkdir(parents=True)
         files={}
         required_evidence=evidence.contract(spec)
         entries={}
@@ -233,11 +270,16 @@ def freeze(store, spec, work, done, *, stage_validator=None):
             entries=evidence.items_from_bytes(indexed,required_evidence)
             names=sorted(set(names) | {evidence.MANIFEST} | {item["path"] for item in entries.values()})
             require(len({n.casefold() for n in names})==len(names), "case-colliding artifact names")
-            (new/"files").mkdir()
             (new/"files"/evidence.MANIFEST).write_bytes(indexed)
             files[evidence.MANIFEST]=digest(indexed)
         remote = None
         kind = spec["kind"]
+        guarded = spec.get("inference_engine_guardrails") is True
+        claimed_profile = profile_claim_names(work, names) if guarded else set()
+        if claimed_profile:
+            require(not work.is_symlink() and spec.get("profile_enabled") is True and claimed_profile <= set(PROFILE_FILES),
+                    "profile files require an approved profile assignment and canonical names")
+            names = sorted(set(names) | set(PROFILE_FILES))
         if spec.get("execution_target_sha256") and remote_kind(kind, spec.get("design_smoke")):
             # The copied handoff determines whether a review requires positive smoke proof.
             hand = safe_file(work, "handoff.json").read_bytes()
@@ -265,6 +307,22 @@ def freeze(store, spec, work, done, *, stage_validator=None):
             require(handoff.get(key)==done[key], "handoff does not match native event: "+key)
         if "session" in handoff:
             require(handoff["session"]==done["session"],"handoff session differs from completion")
+        if guarded:
+            criteria_ids = spec.get("criteria_ids", [])
+            if kind == "plan" and "profile_budget" in handoff:
+                budget = handoff["profile_budget"]
+                validate_profile_budget(budget, criteria_ids)
+                require(not budget["enabled"] or (spec.get("template") == "vllm" and spec.get("execution_target_sha256")),
+                        "an enabled profile budget requires the SSH vllm template")
+            if kind == "review" and "profile_budget_approved" in handoff:
+                budget = handoff["profile_budget_approved"]
+                validate_profile_budget(budget, criteria_ids)
+                plan = sealed_handoff(store, spec["parents"]["plan"])
+                require(handoff.get("verdict") == "approved" and plan.get("profile_budget") == budget,
+                        "profile approval must match the approved plan budget")
+            if kind in MEASUREMENT_KINDS and "results.json" in files:
+                raw = read(new/"files"/"results.json")
+                require(isinstance(raw, dict) and raw.get("profiled") is not True, "formal measurement was profiled")
         if "continue_from" in spec:
             prev=read(store/"stages"/spec["parents"][spec["continue_from"]]["stage"]/"receipt.json")["done"]
             require(done.get("follow_up_of") == prev["dispatch"] and done["task"] != prev["task"] and done["dispatch"] != prev["dispatch"], "follow-up does not reference the original dispatch")
@@ -289,6 +347,20 @@ def freeze(store, spec, work, done, *, stage_validator=None):
             if spec.get("design_smoke"):
                 require(proof.get("source_base") == spec["source_base"], "remote smoke used a different base commit")
             record["remote_execution"] = proof
+        if claimed_profile:
+            from remote_experiment import validate_profile_result
+
+            original = done
+            if "technical_repair" in spec or "profile_source" in spec:
+                original = spec.get("profile_source")
+                require(isinstance(original, dict) and "technical_repair" in spec
+                        and original.get("session") == done["session"] and original.get("run") == done["run"]
+                        and original.get("files") == {name: files[name] for name in PROFILE_FILES},
+                        "technical repair changed the original profile identity or bytes")
+                record["profile_source"] = original
+            proof = profile_proof(store, spec, files, original)
+            validate_profile_result(read(new/"files"/PROFILE_FILES[0]), proof["identity"])
+            record["remote_profile"] = proof
         if kind in ("plan", "review"):
             states = {}
             previous = spec["parents"].get("previous_review")
