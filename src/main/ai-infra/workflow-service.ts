@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import {
-  activeWorkflowStages,
   aiInfraRun,
   type AiInfraCreate,
   type AiInfraDecision,
@@ -19,24 +18,28 @@ import { admitWorkflow } from './workflow-entry-store'
 import { engine, runIds, runSegments } from './workflow-engine'
 import { bindFork, executeFork, prepareFork, StaleForkError } from './workflow-fork-admission'
 import {
+  clearWorkflowTimer,
+  resumeWorkflowStartupMonitor,
+  scheduleWorkflowPoll
+} from './workflow-poll-scheduler'
+import {
   assertRunIdentity,
   currentView,
   initializingView,
+  markRecoveryRequired,
+  persistBlockedRecovery,
+  readCachedView,
   recoverView,
   reportedView,
-  reportFailures,
   terminalAdmissionView,
   trySaveView
 } from './workflow-run-view'
 
 export { compareFamilyWorkflow } from './workflow-engine'
+export { stopWorkflowPollMonitor as stopWorkflowMonitor } from './workflow-poll-scheduler'
 
 const inFlightTail = new Map<string, Promise<unknown>>()
 const inFlightAdvance = new Map<string, Promise<AiInfraRun>>()
-const timers = new Map<string, ReturnType<typeof setTimeout>>()
-
-const warnedPending = new Set<string>()
-let quitting = false
 
 function queueOperation<T>(id: string, operation: () => Promise<T>): Promise<T> {
   const tail = inFlightTail.get(id) ?? Promise.resolve()
@@ -54,54 +57,12 @@ function queueMutation(id: string, operation: () => Promise<AiInfraRun>) {
   return queueOperation(id, operation)
 }
 
-function clearTimer(id: string) {
-  clearTimeout(timers.get(id))
-  timers.delete(id)
-}
-
 function schedule(run: AiInfraRun, delayMs?: number) {
-  if (run.status !== 'running' || quitting || timers.has(run.id)) {
-    return
-  }
-  const active = activeWorkflowStages(run)
-  const pollingReceiptsOnly = active.length > 0 && active.every((stage) => stage.wait)
-  const timer = setTimeout(
-    () => {
-      timers.delete(run.id)
-      void advanceWorkflow(run.id).catch(() => {})
-    },
-    delayMs ?? (pollingReceiptsOnly ? 30_000 : 5000)
-  )
-  timer.unref()
-  timers.set(run.id, timer)
+  scheduleWorkflowPoll(run, advanceWorkflow, delayMs)
 }
 
-export function stopWorkflowMonitor() {
-  quitting = true
-  for (const timer of timers.values()) {
-    clearTimeout(timer)
-  }
-  timers.clear()
-}
-
-export async function resumeWorkflowMonitor() {
-  for (const id of await runIds()) {
-    await queueOperation(id, async () => {
-      try {
-        const admission = await readWorkflowAdmissionRecord(id)
-        if (admission.kind === 'fork' && admission.record.state === 'pending_bind') {
-          if (!warnedPending.has(id)) {
-            warnedPending.add(id)
-            console.warn('[AI Infra] Preserving a fork with an interrupted coordinator bind', id)
-          }
-          return
-        }
-        schedule(await recoverView(id, admission))
-      } catch (error) {
-        reportFailures.set(id, errorMessage(error))
-      }
-    })
-  }
+export function resumeWorkflowMonitor() {
+  return resumeWorkflowStartupMonitor(queueOperation)
 }
 
 export async function listWorkflows(workspaceId: string) {
@@ -144,8 +105,9 @@ export function createWorkflow(input: AiInfraCreate) {
   const id = randomUUID()
   return queueMutation(id, async () => {
     const { admission, spec } = await admitWorkflow(id, input)
-    return updateWorkflowView(id, admission, 'create', spec).catch((error: unknown) => {
-      reportFailures.set(id, errorMessage(error))
+    return updateWorkflowView(id, admission, 'create', spec).catch(async (error: unknown) => {
+      const initial = initializingView(id, input, spec.executionTarget?.destination ?? 'local')
+      await trySaveView(id, markRecoveryRequired(initial, errorMessage(error)))
       throw error
     })
   })
@@ -172,11 +134,9 @@ export async function forkWorkflow(input: AiInfraFork) {
           schedule(recovered)
           return recovered
         }
-        reportFailures.set(id, message)
-        return { ...recovered, status: 'blocked', error: message }
+        return await persistBlockedRecovery(id, recovered, message)
       } catch {
-        reportFailures.set(id, message)
-        return { ...initial, status: 'blocked', error: message }
+        return persistBlockedRecovery(id, initial, message)
       }
     }
   })
@@ -190,10 +150,20 @@ async function publishFork(
 ) {
   const reply = await executeFork(record, attempt?.runtime, attempt?.published)
   if (reply.kind === 'stale') {
-    clearTimer(record.id)
+    clearWorkflowTimer(record.id)
     return reply.run
   }
   return publishRun(record.id, { kind: 'fork', record }, reply.raw)
+}
+
+function initializeWorkflowRun(id: string, admission: WorkflowAdmission, delayMs?: number) {
+  if (admission.kind === 'fork' && admission.record.state === 'bound') {
+    return publishFork(admission.record)
+  }
+  if (admission.kind === 'creation') {
+    return updateWorkflowView(id, admission, 'create', admission.raw, delayMs)
+  }
+  throw new Error('The AI Infra run has no initialization request.')
 }
 
 export function advanceWorkflow(id: string): Promise<AiInfraRun> {
@@ -202,24 +172,18 @@ export function advanceWorkflow(id: string): Promise<AiInfraRun> {
     return inflight
   }
   const work = queueOperation(id, async () => {
+    const admission = await readWorkflowAdmissionRecord(id)
+    const before = await currentView(id, admission)
+    if (before.errorCode === 'stale_fork_source') {
+      return before
+    }
     try {
-      const admission = await readWorkflowAdmissionRecord(id)
-      const before = await currentView(id, admission)
-      if (before.errorCode === 'stale_fork_source') {
-        return before
-      }
-      if (before.phase === 'initialize') {
-        if (admission.kind === 'fork' && admission.record.state === 'bound') {
-          return await publishFork(admission.record)
-        }
-        if (admission.kind === 'creation') {
-          return await updateWorkflowView(id, admission, 'create', admission.raw)
-        }
-        throw new Error('The AI Infra run has no initialization request.')
-      }
-      return await updateWorkflowView(id, admission, 'collect')
+      return before.phase === 'initialize'
+        ? await initializeWorkflowRun(id, admission)
+        : await updateWorkflowView(id, admission, 'collect')
     } catch (error) {
-      reportFailures.set(id, errorMessage(error))
+      clearWorkflowTimer(id)
+      await trySaveView(id, markRecoveryRequired(before, errorMessage(error)))
       throw error
     }
   }).finally(() => {
@@ -234,7 +198,7 @@ export function advanceWorkflow(id: string): Promise<AiInfraRun> {
 function mutateRun(id: string, action: string, delayMs?: number) {
   return queueMutation(id, async () => {
     if (action === 'pause') {
-      clearTimer(id)
+      clearWorkflowTimer(id)
     }
     const admission = await readWorkflowAdmissionRecord(id)
     return (
@@ -245,12 +209,33 @@ function mutateRun(id: string, action: string, delayMs?: number) {
 }
 
 export function pauseWorkflow(id: string) {
-  clearTimer(id)
+  clearWorkflowTimer(id)
   return mutateRun(id, 'pause')
 }
 
 export function resumeWorkflow(id: string) {
-  return mutateRun(id, 'resume', 0)
+  return queueMutation(id, async () => {
+    const admission = await readWorkflowAdmissionRecord(id)
+    const terminal = terminalAdmissionView(admission)
+    if (terminal) {
+      return terminal
+    }
+    const cached = await readCachedView(id)
+    if (cached?.phase === 'initialize') {
+      return initializeWorkflowRun(id, admission, 0)
+    }
+    try {
+      return await updateWorkflowView(id, admission, 'resume', undefined, 0)
+    } catch (error) {
+      if (
+        cached?.status === 'recovery_required' &&
+        errorMessage(error).includes('only a paused workflow can be resumed')
+      ) {
+        return updateWorkflowView(id, admission, 'collect', undefined, 0)
+      }
+      throw error
+    }
+  })
 }
 
 export function decideWorkflow(id: string, input: AiInfraDecision) {
@@ -309,7 +294,6 @@ async function publishRun(
   delayMs?: number
 ) {
   const run = assertRunIdentity(id, admission, aiInfraRun.parse(raw))
-  reportFailures.delete(id)
   await trySaveView(id, run)
   schedule(run, delayMs)
   return run

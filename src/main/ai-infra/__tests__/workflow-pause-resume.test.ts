@@ -65,7 +65,11 @@ it('cancels both the pending poll and the poll scheduled by an in-flight advance
   const finishCollect = Promise.withResolvers<void>()
   const pausing = Promise.withResolvers<void>()
   const finishPause = Promise.withResolvers<void>()
+  await writeFile(view, JSON.stringify({ ...run, status: 'paused' }), { mode: 0o600 })
   fixture.engine.mockImplementation(async (_script, [, , action]) => {
+    if (action === 'resume') {
+      return run
+    }
     if (action === 'collect') {
       collecting.resolve()
       await finishCollect.promise
@@ -77,7 +81,7 @@ it('cancels both the pending poll and the poll scheduled by an in-flight advance
     }
     return run
   })
-  await resumeWorkflowMonitor()
+  await resumeWorkflow(run.id)
   expect(vi.getTimerCount()).toBe(1)
   const advancing = advanceWorkflow(run.id)
   await collecting.promise
