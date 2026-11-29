@@ -29,3 +29,5 @@ Orca_plus AI Infra · 基线阶段
 ## 选择 SSH 时
 
 SSH 任务在本地 out/ 保存方案和 bench.py，用本单远端 smoke 入口在所选目标检验当前脚本。将真实命令、退出码和烟测回执纳入本轮交付，列出正式实验所需的资源和解释器。
+
+启用 `inference_engine_guardrails` 的 SSH `vllm` 任务，只有冻结的 G1 口径与预算明确批准诊断负载和时限（最多 600 秒）时，才可在 `bench.py` 实现 `--mode profile` 并在 `handoff.json` 声明 `"profile_budget": {"enabled": true, "max_seconds": <N>, "criterion_id": "<G1-id>"}`。诊断执行有界负载，输出含 `status`、`mode`、`identity`、`profiled_component`、`workload`、`profiler`、`timing_denominator`、`observations` 的 JSON。`--mode full` 全程关闭 profiler。

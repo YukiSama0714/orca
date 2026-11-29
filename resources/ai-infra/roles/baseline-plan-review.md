@@ -27,3 +27,5 @@ Orca_plus AI Infra · 基线阶段
 ## 选择 SSH 时
 
 SSH 模式用本单远端 smoke 入口运行确切被审脚本。记录真实命令和退出码，保留两份远端烟测文件。本轮完成后，批准与目标、版本和试跑证据一起签收。
+
+若方案声明 `profile_budget.enabled == true`，核实引用的冻结 G1 口径正文明确覆盖诊断负载与 `max_seconds` 上限，且 `bench.py` 的 `--mode profile` 与 `--mode full` 隔离后，方可在批准的 `handoff.json` 原样回填为 `profile_budget_approved`。

@@ -6,6 +6,8 @@
 
 指出当前限速因素，例如 GPU 计算、KV Cache 带宽、排队或 CPU 调度。说明哪个观测能把它与其他解释区分开。
 
+`metrics`、`review`、`baseline_analysis`、`candidate_verification` 有已核验的 `remote-profile.json` 时引用该诊断证据，缺少时写「缺证」。
+
 ## Q2 对照是否同等调优
 
 核对相同的模型、精度、负载、硬件与运行条件。基线和候选各用合理的配置。记录开关及固定参数的理由。
@@ -13,6 +15,8 @@
 ## Q3 提升是否超过物理上限
 
 量出改动路径在基线耗时中的占比 `p`。若该路径加速 `s` 倍，用 Amdahl 上限 `1 / ((1 - p) + p / s)` 校核端到端提升。超过上限时检查分母、计时边界和其他同时变化的路径。
+
+`metrics`、`review`、`baseline_analysis`、`candidate_verification` 引用已核验的 `remote-profile.json` 中对应的计时分母与观测，缺少时写「缺证」。
 
 ## Q4 是否统计错误和正确性
 
