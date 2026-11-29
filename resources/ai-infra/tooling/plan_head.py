@@ -19,8 +19,8 @@ def load_anchor(store):
     return anchor_for(store,record)
 
 
-def confirm_plan(store, anchor, ref):
-    record=checked_parents(store,{**anchor,"stage":":head-audit:", "parents":{"plan":ref}})["plan"]
+def confirm_plan(store, anchor, ref, **readers):
+    record=checked_parents(store,{**anchor,"stage":":head-audit:", "parents":{"plan":ref}}, anchor=anchor, **readers)["plan"]
     require(record["kind"]=="plan","head must reference a frozen plan")
     return record
 
@@ -29,19 +29,20 @@ def slot_path(store, previous):
     return store/"plan-head"/("origin" if previous is None else previous["sha256"])
 
 
-def chain(store,anchor):
+def chain(store,anchor, *, memo=None, file_digest=None, read_edge=None):
+    read_edge = read_edge or Path.read_bytes
     refs=[]
     seen=set()
     previous=None
     while True:
         slot=slot_path(store,previous)
-        if not slot.exists():
+        if not slot.exists() and not slot.is_symlink():
             return refs
-        edge=json.loads(safe_file(slot,"edge.json").read_bytes())
+        edge=json.loads(read_edge(safe_file(store, (slot / "edge.json").relative_to(store).as_posix())))
         require(edge["run"]==anchor["run"] and edge["goal_sha256"]==anchor["goal_sha256"] and edge["previous"]==previous, "plan pointer does not match its predecessor, run or goal")
         ref=normalize(edge["next"])
         require(ref==edge["next"] and ref["sha256"] not in seen, "invalid or cyclic plan pointer")
-        plan=confirm_plan(store,anchor,ref)
+        plan=confirm_plan(store,anchor,ref,memo=memo,file_digest=file_digest,read_file=read_edge)
         if previous:
             require(previous in plan["parents"].values(), "plan revision is missing its previous plan")
         refs.append(ref)
@@ -51,6 +52,8 @@ def chain(store,anchor):
 
 def advance(store, ref, previous=None):
     store=Path(store)
+    marker = store / "anchor/baseline-fork.json"
+    require(not (marker.exists() or marker.is_symlink()), "a fork cannot advance the frozen baseline plan")
     ref=normalize(ref)
     previous=normalize(previous) if previous is not None else None
     anchor=load_anchor(store)

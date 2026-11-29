@@ -77,6 +77,21 @@ ROLES = {
 }
 
 BASELINE_KINDS = ("research", "metrics", "plan", "review", "baseline", "replication")
+FORK_CAPABILITY = "baseline_fork"
+IMPORTABLE_BASELINE_KINDS = frozenset((
+    *BASELINE_KINDS, "baseline_analysis", "research_codebase", "research_external",
+    "gemini_draft", "opus_draft", "design_arbiter", "deadlock_triage", "supplement",
+))
+POST_G2_KINDS = frozenset((
+    "gemini_draft", "opus_draft", "design_arbiter", "design", "design_review", "implementation",
+    "code_review", "candidate_verification", "assessment", "deadlock_triage", "meta_review",
+))
+ALLOWED_DIRECT_IMPORTED_PARENTS = {
+    "design": frozenset(("baseline", "replication", "metrics", "baseline_analysis")),
+    "design_arbiter": frozenset(("baseline", "replication", "metrics", "baseline_analysis")),
+    "candidate_verification": frozenset(("baseline", "plan", "approval")),
+    "meta_review": frozenset(("research", "research_codebase", "research_external", "metrics", "baseline_analysis")),
+}
 META_REVIEW_PARENTS = (
     "research", "research_codebase", "research_external", "metrics", "baseline_analysis",
     "deadlock_triage", "assessment", "candidate_verification", "supplement",

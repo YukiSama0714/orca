@@ -10,10 +10,11 @@ import tempfile
 
 import evidence
 import dispatch_lineage
-from materials import digest, immutable
+from materials import checked_name, digest, immutable
 import review_verdict
 from stage_catalog import (
-    BASELINE_KINDS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
+    ALLOWED_DIRECT_IMPORTED_PARENTS, BASELINE_KINDS, FOLLOW_PREDECESSORS,
+    IMPORTABLE_BASELINE_KINDS, MEASUREMENT_KINDS, META_REVIEW_PARENTS, POST_G2_KINDS,
     PROFILE_FILES, SMOKE_AUTHORS, SMOKE_REVIEWERS, Rejected, profile_claim_names, remote_kind, require, research_dependencies,
     stage_parent_kinds,
 )
@@ -40,13 +41,78 @@ def hash_format(value):
 def safe_file(root, name):
     require(isinstance(name,str) and name and "\\" not in name, "invalid artifact name")
     rel = PurePosixPath(name)
-    require(not rel.is_absolute() and str(rel) == name and not any(p in ("..", ".") for p in rel.parts), "artifact escapes stage")
+    require(rel.parts and not rel.is_absolute() and str(rel) == name
+            and not any(p in ("..", ".") or Path(p).drive for p in rel.parts), "artifact escapes stage")
     node = root
     for part in rel.parts:
         node = node / part
         require(not node.is_symlink(), "symlink artifact: "+name)
     require(node.is_file(), "missing regular artifact: "+name)
     return node
+
+
+FORK_REFS = {
+    "baseline": "baseline_ref", "replication": "replication_ref", "plan": "plan_ref",
+    "approval": "approval_ref", "metrics": "metrics_ref", "baseline_analysis": "analysis_ref",
+}
+FORK_HASHES = (
+    "baseline_family_key", "source_goal_sha256", "source_workflow_sha256",
+    "inherited_criteria_sha256", "comparison_md_sha256",
+)
+FORK_OPTIONAL_HASHES = ("source_execution_target_sha256", "baseline_criteria_sha256", "fcfs_comparison_sha256")
+FORK_IDS = ("source_run", "root_run_dir_id", "parent_run_dir_id")
+
+
+def baseline_family_key(source_run, baseline_ref, replication_ref):
+    return digest(encode({"source_run": source_run, "baseline_sha256": baseline_ref["sha256"],
+                          "replication_sha256": replication_ref["sha256"]}))
+
+
+def validate_baseline_fork(fork):
+    require(isinstance(fork, dict) and set(fork) == {
+        "version", "template", "facts_sha256", "imported_stages", *FORK_IDS, *FORK_HASHES,
+        *FORK_OPTIONAL_HASHES, *FORK_REFS.values(),
+    }, "invalid baseline fork manifest fields")
+    require(type(fork["version"]) is int and fork["version"] == 1
+            and fork["template"] in ("vllm", "fcfs"), "invalid baseline fork version or template")
+    for field in FORK_IDS:
+        identity(fork[field])
+    for field in FORK_HASHES:
+        hash_format(fork[field])
+    for field in FORK_OPTIONAL_HASHES:
+        if fork[field] is not None:
+            hash_format(fork[field])
+    require((fork["fcfs_comparison_sha256"] is not None) == (fork["template"] == "fcfs"),
+            "invalid FCFS comparison digest")
+    facts, imported = fork["facts_sha256"], fork["imported_stages"]
+    require(isinstance(facts, dict) and facts and isinstance(imported, dict), "invalid frozen facts or imported stages")
+    for name, sha in facts.items():
+        checked_name(name)
+        require(not any(Path(part).drive for part in PurePosixPath(name).parts), "invalid frozen fact path")
+        hash_format(sha)
+    for stage, sha in imported.items():
+        identity(stage)
+        hash_format(sha)
+    for field in FORK_REFS.values():
+        ref = fork[field]
+        if field == "analysis_ref" and ref is None:
+            continue
+        require(isinstance(ref, dict) and set(ref) == {"stage", "sha256"} and
+                imported.get(identity(ref["stage"])) == hash_format(ref["sha256"]), "unbound imported reference: " + field)
+    require(fork["baseline_family_key"] == baseline_family_key(fork["source_run"], fork["baseline_ref"],
+                                                              fork["replication_ref"]), "baseline family key differs")
+    return fork
+
+
+def load_baseline_fork(store, expected_sha=None, *, read_file=None, anchor=None):
+    read_file = read_file or Path.read_bytes
+    if anchor is None:
+        anchor = json.loads(read_file(safe_file(store, "anchor/anchor.json")))
+    raw = read_file(safe_file(store, "anchor/baseline-fork.json"))
+    sha = digest(raw)
+    require(sha == anchor.get("baseline_fork_sha256") and (expected_sha is None or sha == expected_sha),
+            "frozen baseline fork manifest changed")
+    return validate_baseline_fork(json.loads(raw)), sha
 
 
 def sealed_handoff(store, ref):
@@ -96,7 +162,7 @@ def publish(temp, target):
     return True
 
 
-def init(store, run, goal, workflow, execution_target=None, *, restore_missing=False):
+def init(store, run, goal, workflow, execution_target=None, *, restore_missing=False, baseline_fork=None):
     identity(run)
     store.mkdir(parents=True, exist_ok=True)
     anchor = store/"anchor"
@@ -107,6 +173,12 @@ def init(store, run, goal, workflow, execution_target=None, *, restore_missing=F
     if execution_target is not None:
         record["execution_target_sha256"] = digest(execution_target)
         files["execution-target.json"] = execution_target
+    if baseline_fork is not None:
+        fork = validate_baseline_fork(json.loads(baseline_fork))
+        require(record.get("execution_target_sha256") == fork["source_execution_target_sha256"],
+                "SSH target differs from frozen baseline")
+        record["baseline_fork_sha256"] = digest(baseline_fork)
+        files["baseline-fork.json"] = baseline_fork
     files["anchor.json"] = encode(record)
     with tempfile.TemporaryDirectory(dir=store, prefix=".init-") as tmp:
         new = Path(tmp)/"anchor"
@@ -133,7 +205,7 @@ def init(store, run, goal, workflow, execution_target=None, *, restore_missing=F
 
 def anchor_for(store, spec):
     anchor = store/"anchor"
-    record = read(anchor/"anchor.json")
+    record = read(safe_file(store, "anchor/anchor.json"))
     expected = {"run":identity(spec["run"]), "goal_sha256":hash_format(spec["goal_sha256"])}
     require(record.get("workflow_version") == spec.get("workflow_version") == "1.9",
             "unsupported workflow version")
@@ -143,41 +215,98 @@ def anchor_for(store, spec):
     require(spec.get("execution_target_sha256") == record.get("execution_target_sha256"), "SSH target differs from Run anchor")
     if "execution_target_sha256" in record:
         expected["execution_target_sha256"] = digest(safe_file(anchor, "execution-target.json").read_bytes())
+    if "baseline_fork_sha256" in record:
+        require(spec.get("baseline_fork_sha256") == record["baseline_fork_sha256"], "assignment baseline fork changed")
+        fork, sha = load_baseline_fork(store, record["baseline_fork_sha256"], anchor=record)
+        require(record.get("execution_target_sha256") == fork["source_execution_target_sha256"],
+                "SSH target differs from frozen baseline")
+        expected["baseline_fork_sha256"] = sha
+    else:
+        require("baseline_fork_sha256" not in spec, "assignment baseline fork has no Run anchor")
     require(record == expected, "wrong run, goal or workflow rules")
     require(digest((anchor/"goal.md").read_bytes()) == record["goal_sha256"], "frozen goal changed")
     return record
 
 
-def checked_parents(store, spec):
-    verified = {}
+def check_importable(record, handoff=None):
+    kind = record["kind"]
+    require(kind in IMPORTABLE_BASELINE_KINDS, "stage is outside the baseline ancestry: " + kind)
+    if kind == "design_arbiter":
+        require(handoff.get("target_phase") == "plan", "imported arbiter belongs to post-G2 design")
+    if kind == "deadlock_triage":
+        require(handoff.get("deadlock_kind") == "plan", "imported triage belongs to post-G2 review")
+
+
+def checked_parents(store, spec, *, memo=None, file_digest=None, read_file=None, anchor=None, fork=None):
+    read_file = read_file or Path.read_bytes
+    file_digest = file_digest or (lambda path: digest(read_file(path)))
+    if anchor is None:
+        anchor = json.loads(read_file(safe_file(store, "anchor/anchor.json")))
+    require(("baseline_fork_sha256" in anchor) == ("baseline_fork_sha256" in spec)
+            and anchor.get("baseline_fork_sha256") == spec.get("baseline_fork_sha256"),
+            "assignment baseline fork differs from Run anchor")
+    if "baseline_fork_sha256" in anchor:
+        if fork is None:
+            fork, _ = load_baseline_fork(store, spec["baseline_fork_sha256"], read_file=read_file, anchor=anchor)
+        require(spec["stage"] not in fork["imported_stages"], "assignment targets an imported stage")
+    verified = {} if memo is None else memo
     active = set()
 
-    def inspect(ref):
+    def inspect(ref, *, from_imported=False):
         stage = identity(ref["stage"])
         sha = hash_format(ref["sha256"])
-        path = store/"stages"/stage
-        if stage in verified:
-            require(verified[stage][0] == sha, "conflicting ancestry: "+stage)
-            return verified[stage][1]
+        prefix = "stages/" + stage + "/"
+        is_imported = fork is not None and stage in fork["imported_stages"]
+        require(not from_imported or is_imported, "imported stage has a native ancestor: "+stage)
         require(stage not in active and stage != spec["stage"], "cyclic ancestry")
+        if stage in verified:
+            require(verified[stage][0] == sha and verified[stage][2] == is_imported, "conflicting ancestry: "+stage)
+            return verified[stage][1]
         active.add(stage)
-        body = safe_file(path,"receipt.json").read_bytes()
+        body = read_file(safe_file(store, prefix+"receipt.json"))
         require(digest(body)==sha,"stale or substituted parent: "+stage)
         record = json.loads(body)
-        require((record["stage"], record["run"], record["goal_sha256"]) == (stage, spec["run"], spec["goal_sha256"]), "parent identity or goal mismatch: "+stage)
-        require(record.get("workflow_version") == "1.9" and record.get("workflow_sha256") == spec["workflow_sha256"],
+        if is_imported:
+            require(sha == fork["imported_stages"][stage], "imported receipt differs from frozen baseline fork")
+            run, goal = fork["source_run"], fork["source_goal_sha256"]
+            workflow, target = fork["source_workflow_sha256"], fork["source_execution_target_sha256"]
+        else:
+            run, goal = spec["run"], spec["goal_sha256"]
+            workflow, target = spec["workflow_sha256"], spec.get("execution_target_sha256")
+        require((record["stage"], record["run"], record["goal_sha256"]) == (stage, run, goal), "parent identity or goal mismatch: "+stage)
+        require(record.get("workflow_version") == "1.9" and record.get("workflow_sha256") == workflow,
                 "parent workflow rules differ: " + stage)
-        require(record.get("execution_target_sha256") == spec.get("execution_target_sha256"), "parent execution target differs: "+stage)
+        require(record.get("execution_target_sha256") == target, "parent execution target differs: "+stage)
         for name, expected in record["files"].items():
-            require(digest(safe_file(path/"files",name).read_bytes()) == expected, "frozen artifact changed: "+stage+"/"+name)
+            require(file_digest(safe_file(store, prefix+"files/"+name)) == expected, "frozen artifact changed: "+stage+"/"+name)
+        if is_imported:
+            check_importable(record, read_sealed_json(store, ref, record, "handoff.json", read_file)
+                             if record["kind"] in ("design_arbiter", "deadlock_triage") else None)
         for ancestor in record["parents"].values():
-            inspect(ancestor)
+            inspect(ancestor, from_imported=is_imported)
         active.remove(stage)
-        verified[stage] = (sha, record)
+        verified[stage] = (sha, record, is_imported)
         return record
 
     require(isinstance(spec["parents"],dict), "parents must be named refs")
     return {name:inspect(ref) for name,ref in spec["parents"].items()}
+
+
+def read_sealed_json(store, ref, record, name, read_file=Path.read_bytes):
+    raw = read_file(safe_file(store, "stages/" + identity(ref["stage"]) + "/files/" + name))
+    require(digest(raw) == record["files"][name], "frozen artifact changed: " + name)
+    return json.loads(raw)
+
+
+def fork_research_refs(fork, records):
+    def children(record):
+        return {records[ref["stage"]][1]["kind"]: ref for ref in record["parents"].values()}
+
+    metrics = records[fork["metrics_ref"]["stage"]][1]
+    refs = children(metrics)
+    if research := refs.get("research"):
+        refs = {**children(records[research["stage"]][1]), **refs}
+    return {role: refs[role] for role in ("research", "research_codebase", "research_external") if role in refs}
 
 
 def check_plan_revision(refs, parents):
@@ -197,9 +326,33 @@ def check_plan_revision(refs, parents):
 def preflight(store, spec, session=None, *, require_reserved=False):
     identity(spec["stage"])
     evidence.contract(spec)
-    anchor_for(store,spec)
+    anchor = anchor_for(store,spec)
     require(spec["kind"] and isinstance(spec["kind"], str), "missing stage kind")
-    parents = checked_parents(store,spec)
+    fork = None
+    memo = {}
+    if "baseline_fork_sha256" in spec:
+        fork, _ = load_baseline_fork(store, spec["baseline_fork_sha256"], anchor=anchor)
+        require(spec["kind"] in POST_G2_KINDS, "role cannot be dispatched on a frozen baseline")
+    parents = checked_parents(store,spec,memo=memo,anchor=anchor,fork=fork)
+    if fork is not None:
+        kind = spec["kind"]
+        if kind == "design_arbiter":
+            require(spec.get("blind_proposals", {}).get("target_phase") == "design", "fork arbiter must target design")
+        if kind == "deadlock_triage":
+            require(parents.get("review", {}).get("kind") in ("design_review", "code_review"),
+                    "fork triage must target post-G2 review")
+        allowed = ALLOWED_DIRECT_IMPORTED_PARENTS.get(kind, frozenset())
+        canonical = {alias: fork[key] for alias, key in FORK_REFS.items()
+                     if alias != "approval" or kind == "candidate_verification"}
+        if kind == "meta_review":
+            checked_parents(store, {**spec, "parents": {"metrics": fork["metrics_ref"]}},
+                            memo=memo, anchor=anchor, fork=fork)
+            canonical.update(fork_research_refs(fork, memo))
+        for alias, ref in spec["parents"].items():
+            if ref["stage"] in fork["imported_stages"]:
+                require(alias in allowed and ref == canonical.get(alias), "unapproved direct imported parent: "+alias)
+            if alias in FORK_REFS and alias in canonical:
+                require(ref == canonical[alias], "parent differs from frozen baseline: "+alias)
     kinds = stage_parent_kinds(spec, parents)
     for name,kind in kinds.items():
         require(name in parents and parents[name]["kind"] == kind, "missing or wrong dependency: "+name)

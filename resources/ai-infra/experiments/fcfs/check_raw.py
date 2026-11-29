@@ -1,8 +1,9 @@
 """Inspect the actual raw semantic evidence, source identity, and work checks from the accepted vLLM plan."""
 import hashlib,json
-def verify(store, facts, stage):
-    load=lambda p:json.loads(p.read_bytes())
-    sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+from pathlib import Path
+def verify(store, facts, stage, *, read_file=Path.read_bytes):
+    load=lambda p:json.loads(read_file(p))
+    sha=lambda p:hashlib.sha256(read_file(p)).hexdigest()
     ref=load(store/'stages'/stage/'receipt.json')['parents']['plan']
     record=load(store/'stages'/stage/'files/results.json')
     source=load(facts/'provenance.json');source_hashes={p:v['sha256'] for p,v in source['files'].items()}

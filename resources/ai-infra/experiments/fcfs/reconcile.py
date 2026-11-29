@@ -6,23 +6,23 @@ import json
 import re
 from statistics import median
 
-def read(path):return json.loads(path.read_bytes())
+def read(path, read_file=Path.read_bytes):return json.loads(read_file(path))
 def check(expression, message):
     if not expression:raise ValueError(message)
-def file_sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
+def file_sha(path, read_file=Path.read_bytes):return hashlib.sha256(read_file(path)).hexdigest()
 def percent(x,y):return abs(x-y)/max(x,y) if max(x,y) else 0
 
 
-def remote_environment(store, first, second):
+def remote_environment(store, first, second, read_file=Path.read_bytes):
     if not any("execution_target_sha256" in row for row in (first, second)):
         return None
     environments = []
     for row in (first, second):
         folder = store / "stages" / row["stage"] / "files"
         name = "remote-execution.json"
-        check(name in row["files"] and file_sha(folder / name) == row["files"][name],
+        check(name in row["files"] and file_sha(folder / name, read_file) == row["files"][name],
               "missing or changed SSH execution receipt")
-        remote = read(folder / name)
+        remote = read(folder / name, read_file)
         check(remote["target_sha256"] == row.get("execution_target_sha256")
               and remote["raw_sha256"] == row["files"]["results.json"]
               and remote["plan_sha256"] == row["parents"]["plan"]["sha256"],
@@ -36,7 +36,7 @@ def remote_environment(store, first, second):
     return {k: environments[0][k] for k in ("target_sha256", "host", "machine", "python", "python_version")}
 
 
-def measurement_identity(store, receipt, raw_sha):
+def measurement_identity(store, receipt, raw_sha, read_file=Path.read_bytes):
     done = receipt['done']
     keys = ('run', 'task', 'dispatch')
     source = receipt.get('measurement_source')
@@ -55,8 +55,8 @@ def measurement_identity(store, receipt, raw_sha):
               'invalid prior stage in repair history')
         used.add(stage)
         folder = control/'rejected'/stage
-        rejection = read(folder/'decision.json')
-        native = read(control/'native'/(stage+'.done.json'))
+        rejection = read(folder/'decision.json', read_file)
+        native = read(control/'native'/(stage+'.done.json'), read_file)
         check(native['native_status']=='completed' and native['outcome']=='succeeded' and native['mail_id'],
               'missing original native completion')
         check(all(rejection[k] == native[k] for k in (*keys,'session','stage')) and
@@ -65,21 +65,21 @@ def measurement_identity(store, receipt, raw_sha):
         check(current['follow_up_of']==native['dispatch'] and current['session']==native['session'] and
               current['task']!=native['task'] and rejection['measurement_source']==source,
               'correction did not continue original author or used different measurement')
-        check(rejection['files']['results.json']==raw_sha==file_sha(folder/'files/results.json'),
+        check(rejection['files']['results.json']==raw_sha==file_sha(folder/'files/results.json', read_file),
               'original rejected measurement bytes changed')
         current=native
-        prior=read(control/'specs'/(stage+'.json')).get('technical_repair')
+        prior=read(control/'specs'/(stage+'.json'), read_file).get('technical_repair')
     check(all(source[k]==current[k] for k in (*keys,'session')), 'measurement origin is not the first executed task')
     return {key:source[key] for key in keys}
 
-def dataset(store, stage, expected_role):
+def dataset(store, stage, expected_role, read_file=Path.read_bytes):
     folder=store/'stages'/stage
-    receipt=read(folder/'receipt.json')
+    receipt=read(folder/'receipt.json', read_file)
     check(receipt['kind']==expected_role,'wrong role '+stage)
     raw=folder/'files/results.json'
-    check(file_sha(raw)==receipt['files']['results.json'],'raw changed '+stage)
-    results=read(raw)
-    identity=measurement_identity(store,receipt,receipt['files']['results.json'])
+    check(file_sha(raw, read_file)==receipt['files']['results.json'],'raw changed '+stage)
+    results=read(raw, read_file)
+    identity=measurement_identity(store,receipt,receipt['files']['results.json'], read_file)
     check(results['identity']==identity,'wrong run identity '+stage)
     check(receipt['done']['completed'] is True and receipt['done']['outcome']=='succeeded','task incomplete')
     check(results.get('status')=='complete' and results['mode']=='full' and bool(results['source_sha256']) and bool(results['semantics']),'missing mandatory metadata')
@@ -98,14 +98,14 @@ def dataset(store, stage, expected_role):
         cells[key]={'a_ns':median(a),'b_ns':median(b),'a_range_ns':[min(a),max(a)],'b_range_ns':[min(b),max(b)],'n_pairs':len(pairs),'ab_pairs':orders.count('AB'),'ba_pairs':orders.count('BA')}
     check(set(cells)=={(n,p) for n in (128,4096) for p in ('head','middle','tail')},'incorrect cells')
     return receipt,results,cells
-def reconcile(store, first, second):
-    r1,raw1,first_cells=dataset(store,first,'baseline')
-    r2,raw2,second_cells=dataset(store,second,'replication')
+def reconcile(store, first, second, *, read_file=Path.read_bytes):
+    r1,raw1,first_cells=dataset(store,first,'baseline',read_file)
+    r2,raw2,second_cells=dataset(store,second,'replication',read_file)
     check(r1['run']==r2['run'] and r1['goal_sha256']==r2['goal_sha256'],'changed goal/run')
     check(r1['parents']['plan']==r2['parents']['plan'] and r1['parents']['approval']==r2['parents']['approval'],'changed plan/approval')
-    check(r2['parents']['baseline']=={'stage':first,'sha256':file_sha(store/'stages'/first/'receipt.json')},'wrong source for replay')
+    check(r2['parents']['baseline']=={'stage':first,'sha256':file_sha(store/'stages'/first/'receipt.json', read_file)},'wrong source for replay')
     check(r1['done']['session']!=r2['done']['session'],'same native session')
-    environment = remote_environment(store, r1, r2)
+    environment = remote_environment(store, r1, r2, read_file)
     check(raw1['source_sha256']==raw2['source_sha256'],'observed source differs')
     cells=[];large=[];small=[];stability=[]
     for n in (128,4096):

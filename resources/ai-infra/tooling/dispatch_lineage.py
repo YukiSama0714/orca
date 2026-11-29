@@ -10,14 +10,14 @@ def slot(store, group, key):
     return store / "dispatch-lineage" / group / (key + ".json")
 
 
-def review_chain(store, plan):
+def review_chain(store, plan, *, read_file=None):
     path = slot(store, "reviews", plan["sha256"])
     chain = set()
     tip = None
-    while path.is_file():
-        if path.is_symlink():
+    while path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_file():
             raise ValueError("invalid dispatch lineage file")
-        tip = json.loads(path.read_bytes())["stage"]
+        tip = json.loads(read_file(path) if read_file else path.read_bytes())["stage"]
         if tip in chain:
             raise ValueError("cyclic review repair lineage")
         chain.add(tip)
