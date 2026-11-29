@@ -4,10 +4,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -28,6 +30,9 @@ import strict_pair
 from native_driver import NativeDriver, model_route, save
 from pilot import Pilot, has_capability
 from materials import digest, tree_files
+
+if os.name == "posix":
+    import remote_worker
 
 PRE_REV6_CAPABILITIES = [
     "amend_criteria", "baseline_analysis", "baseline_analysis_followup", "deadlock_triage",
@@ -83,6 +88,30 @@ VERIFY_SMOKE = (
 
 
 class StageCatalogInvariants(unittest.TestCase):
+    def test_environment_comparison_distinguishes_observations_from_failed_probes(self):
+        left = {"remote_execution": {"environment": {
+            "cuda_visible_devices": {"status": "unset"},
+            "host_gpus": {"status": "unavailable"},
+            "packages": {"status": "ok", "items": {"torch": {"status": "not_installed"}}},
+            "source": {"kind": "unavailable"},
+        }}}
+        right = {"remote_execution": {"environment": {
+            "cuda_visible_devices": {"status": "set", "value": ""},
+            "host_gpus": {"status": "ok", "gpus": [["GPU-1"]]},
+            "packages": {"status": "ok", "items": {"torch": {"status": "installed", "version": "1|x\t`tag`\x00"}}},
+            "source": {"kind": "candidate", "candidate_base": "b" * 40, "candidate_tree": "c" * 40},
+        }}}
+        lines, drift = comparison.environment_note(left, right, compare_candidate_base=True)
+        self.assertEqual(drift, ["cuda_visible_devices", "packages.torch"])
+        note = "\n".join(lines)
+        self.assertIn('set("")', note)
+        self.assertIn(r"1\|x \`tag\`", note)
+        self.assertNotIn("\t", note)
+        self.assertNotIn("\x00", note)
+        left["remote_execution"]["environment"]["packages"] = {"status": "unavailable"}
+        left["remote_execution"]["environment"]["cuda_visible_devices"] = {"status": "unavailable"}
+        self.assertEqual(comparison.environment_note(left, right, compare_candidate_base=True)[1], [])
+
     def test_legacy_smoke_preserves_observed_commands_under_not_run(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -1114,7 +1143,7 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertFalse(self.run["canDistillLessons"])
         return worker
 
-    def approve_topic(self, research=None, *, codebase_report=None, **decision):
+    def approve_topic(self, research=None, *, codebase_report=None, criteria="Preserve cancellation semantics", **decision):
         self.seal("facts")
         self.decide("confirm")
         if self.run["stages"][-1]["role"] == "research_external":
@@ -1124,7 +1153,7 @@ class CandidateWorkflow(unittest.TestCase):
             self.seal("research", draft=research)
             research = None
         self.seal("metrics", draft=research)
-        self.decide("approve", criteria="Preserve cancellation semantics", **decision)
+        self.decide("approve", criteria=criteria, **decision)
 
     def test_status_reports_design_route_after_g1_switch(self):
         self.initialize(designRoute="single")
@@ -1261,10 +1290,13 @@ class CandidateWorkflow(unittest.TestCase):
         for name in names:
             self.assertEqual(lock["references"][name], digest((BUNDLE / "references" / name).read_bytes()))
         benchmark, review, arbiter = ("references/" + name for name in names)
+        guide = "references/inference-engine-guide.md"
+        self.assertEqual(lock["references"][guide.removeprefix("references/")], digest((BUNDLE / guide).read_bytes()))
         mounts = {
             "metrics": {benchmark}, "plan": {benchmark}, "review": {benchmark, review},
-            "baseline_analysis": {benchmark}, "design": {benchmark}, "design_review": {benchmark, review},
-            "code_review": {review}, "candidate_verification": {benchmark}, "deadlock_triage": {review},
+            "baseline_analysis": {benchmark}, "design": {benchmark, guide}, "design_review": {benchmark, review, guide},
+            "implementation": {guide}, "code_review": {review, guide}, "candidate_verification": {benchmark, guide},
+            "deadlock_triage": {review},
             "design_arbiter": {arbiter},
         }
         for role in stage_catalog.ROLES:
@@ -1347,6 +1379,28 @@ class CandidateWorkflow(unittest.TestCase):
                 self.assertEqual((pilot.control / "roles/metrics.md").read_bytes(), (BUNDLE / "roles/metrics.md").read_bytes())
                 self.assertEqual({name: has_capability(pilot.lock(), name) for name in REV6_CAPABILITIES},
                                  dict.fromkeys(REV6_CAPABILITIES, False))
+
+    def test_prelock_upgrade_replaces_partial_roles_references_and_helpers(self):
+        with patch.object(admission, "init", side_effect=OSError("interrupted before lock")):
+            with self.assertRaises(OSError):
+                self.initialize()
+        control = self.root / "control"
+        artifacts = (
+            ("roles/implementation.md", "roles/implementation.md"),
+            ("evidence.py", "tooling/evidence.py"),
+            ("references/inference-engine-guide.md", "references/inference-engine-guide.md"),
+        )
+        for location, _ in artifacts:
+            (control / location).write_bytes(b"partial from prior bundle")
+        self.assertFalse((control / "input-lock.json").exists())
+        self.initialize()
+        for location, source in artifacts:
+            self.assertEqual((control / location).read_bytes(), (BUNDLE / source).read_bytes())
+        lock = self.pilot.lock()
+        (control / "references/inference-engine-guide.md").write_bytes(b"tampered")
+        self.approve_topic()
+        with self.assertRaises(ValueError):
+            self.pilot.initial_inputs(lock, "implementation")
 
     def test_pre_upgrade_explicit_lock_preserves_legacy_drafts_and_review(self):
         self.initialize(pre_rev6=True, designRoute="dual")
@@ -1597,7 +1651,17 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertFalse((self.job(self.stage("facts")) / "inputs/experiments.tsv").exists())
 
     def test_fcfs_ledger_summarizes_reconciled_six_cell_measurements(self):
-        self.initialize(template="fcfs")
+        self.check_fcfs_ledger(remote=False)
+
+    def test_ssh_fcfs_uses_the_same_environment_reporting_as_vllm(self):
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture_with_environment):
+            self.check_fcfs_ledger(remote=True)
+
+    def check_fcfs_ledger(self, remote):
+        if remote:
+            self.initialize_remote(template="fcfs")
+        else:
+            self.initialize(template="fcfs")
         self.approve_topic()
         self.seal("plan")
         self.seal("review")
@@ -1640,13 +1704,20 @@ class CandidateWorkflow(unittest.TestCase):
         entry = self.ledger()[-1]
         self.assertEqual((entry["stage"], entry["kind"], entry["verdict"]), (row["id"], "baseline", "reconciled"))
         self.assertEqual(entry["commit"], engine.load(BUNDLE / "experiments/fcfs/provenance.json")["commit"][:12])
-        self.assertEqual(entry["summary"], "90 measured pairs per run. 3 large-queue positions met the template's benefit screen. "
-                         "Small-queue guards met: True. Maximum relative difference: 0.00%.")
+        if remote:
+            self.assertIn("cuda_visible_devices", entry["summary"])
+            report = engine.operate(self.root, "artifact", {"stageId": row["id"], "name": "baseline-comparison.md"})["text"]
+            self.assertIn("cuda_visible_devices", report)
+            spec = self.assignment(row)
+            self.assertNotIn("profile_enabled", spec)
+        else:
+            self.assertEqual(entry["summary"], "90 measured pairs per run. 3 large-queue positions met the template's benefit screen. "
+                             "Small-queue guards met: True. Maximum relative difference: 0.00%.")
 
     def test_single_workflow_copy_and_optional_manifest_preserve_admission(self):
         self.initialize()
         lock = self.pilot.lock()
-        self.assertEqual(lock["capabilities"], sorted(PRE_REV6_CAPABILITIES + REV6_CAPABILITIES))
+        self.assertEqual(lock["capabilities"], sorted(PRE_REV6_CAPABILITIES + REV6_CAPABILITIES + ["inference_engine_guardrails"]))
         self.assertFalse((BUNDLE / "roles/coordinator.md").exists())
         facts = self.start("facts")
         job = self.job(facts)
@@ -1717,7 +1788,23 @@ class CandidateWorkflow(unittest.TestCase):
         self.assert_parent(metrics, "research", self.stage("research"))
         self.seal("plan")
         self.seal("review")
-        self.measure()
+        baseline = self.start("baseline")
+        self.native.finish(self.pilot, baseline)
+        out = self.job(baseline) / "out"
+        attachment = out / "remote-profile.json"
+        attachment.write_bytes(b"legacy generic attachment")
+        manifest = engine.load(out / "evidence.json")
+        manifest["items"].append({"id": "legacy-attachment", "path": attachment.name, "sha256": digest(attachment.read_bytes())})
+        (out / "evidence.json").write_bytes(engine.encoded(manifest))
+        with (out / "report.md").open("a") as report:
+            report.write('\n[attachment](remote-profile.json "evidence:legacy-attachment")\n')
+        self.advance()
+        self.seal("replication")
+        baseline, replication = (engine.latest(self.state(), role) for role in ("baseline", "replication"))
+        expected = comparison.compare(self.pilot, baseline, replication)
+        self.assertEqual((self.root / "comparisons" / (replication["id"] + ".md")).read_bytes(), expected)
+        self.assertEqual((self.pilot.store / "stages" / baseline["id"] / "files" / attachment.name).read_bytes(), attachment.read_bytes())
+        self.seal("baseline_analysis")
         self.decide("supplement", note="Recheck comparability.")
         self.seal("supplement")
         self.decide("develop")
@@ -1940,20 +2027,259 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertNotIn("terminalState", state)
         self.assertNotIn("technicalReturn", state)
 
-    def test_remote_verification_waits_for_approval_of_the_same_candidate(self):
+    def initialize_remote(self, **kwargs):
         self.initialize(executionTarget={"destination": "fixture", "port": None, "python": "python3",
-                                        "workdir": "/fixture", "source_root": "/source"})
+                                         "workdir": "/fixture", "source_root": "/source"}, **kwargs)
 
-        def fetch_result(projection, target, identity, mode):
+    def fetch_fixture(self, projection, target, identity, mode):
+        spec = engine.load(projection / "assignment.json")
+        out = self.pilot.work / "jobs" / spec["stage"] / "out"
+        raw_name, proof_name = (("remote-smoke.json", "remote-smoke-execution.json") if mode == "smoke"
+                                else ("results.json", "remote-execution.json"))
+        proof = engine.load(out / proof_name)
+        self.assertEqual(proof["identity"], identity)
+        return (out / raw_name).read_bytes(), proof
+
+    def fetch_fixture_with_environment(self, projection, target, identity, mode):
+        raw, proof = self.fetch_fixture(projection, target, identity, mode)
+        if mode == "full":
             spec = engine.load(projection / "assignment.json")
+            kind = spec["kind"]
+            if kind == "candidate_verification":
+                candidate = spec["candidate"]
+                source = dict(kind="candidate", candidate_base=candidate["base"], candidate_tree=candidate["tree"])
+            else:
+                source = dict(kind="checkout", head="1" * 40, dirty=True)
+            proof.update(raw_sha256=digest(raw), plan_sha256=spec["parents"]["plan"]["sha256"], environment=dict(
+                cuda_visible_devices={"status": "set", "value": "0"} if kind == "replication" else {"status": "unset"},
+                source=source,
+            ))
             out = self.pilot.work / "jobs" / spec["stage"] / "out"
-            raw_name, proof_name = (("remote-smoke.json", "remote-smoke-execution.json") if mode == "smoke"
-                                    else ("results.json", "remote-execution.json"))
-            proof = engine.load(out / proof_name)
-            self.assertEqual(proof["identity"], identity)
-            return (out / raw_name).read_bytes(), proof
+            (out / "remote-execution.json").write_bytes(remote_experiment.receipt_bytes(proof))
+        return raw, proof
 
-        with patch.object(remote_experiment, "fetch_result", side_effect=fetch_result):
+    def start_remote_baseline(self, budget=None, approved=None):
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture):
+            criteria = (f"Authorize a bounded decode diagnostic for {budget['max_seconds']} seconds" if budget
+                        else "Preserve cancellation semantics")
+            self.approve_topic(criteria=criteria)
+            self.seal("plan", fields={"profile_budget": budget} if budget is not None else None)
+            self.seal("review", fields={"profile_budget_approved": approved} if approved is not None else None)
+        return self.start("baseline")
+
+    def test_unapproved_profile_stays_disabled_and_alias_cannot_publish(self):
+        self.initialize_remote()
+        baseline = self.start_remote_baseline({"enabled": True, "max_seconds": 30, "criterion_id": "G1-01"})
+        spec = self.assignment(baseline)
+        self.assertNotIn("profile_enabled", spec)
+        self.native.finish(self.pilot, baseline)
+        done = self.native.completed[baseline["id"]]
+        identity = {key: done[key] for key in ("run", "task", "dispatch")}
+        job = self.job(baseline)
+        target = engine.load(job / "inputs/execution-target.json")
+        with self.assertRaises(ValueError):
+            remote_experiment.get_contract(job, target, identity, "profile")
+        (job / "out/REMOTE-PROFILE.JSON").write_bytes(b"unauthorized")
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture):
+            self.advance()
+        rejection = engine.load(self.pilot.control / "rejected" / baseline["id"] / "decision.json")
+        self.assertEqual(rejection["measurement_source"], {**identity, "session": done["session"]})
+        self.assertNotIn("profile_source", rejection)
+
+    def test_profile_approval_must_match_the_sealed_plan(self):
+        self.initialize_remote()
+        self.approve_topic()
+        budget = {"enabled": True, "max_seconds": 30, "criterion_id": "G1-01"}
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture):
+            self.seal("plan", fields={"profile_budget": budget})
+            review = self.seal("review", fields={"profile_budget_approved": {**budget, "max_seconds": 31}})
+        self.assertFalse(any(row["role"] == "baseline" for row in self.run["stages"]))
+        self.assertTrue((self.pilot.control / "rejected" / review["id"] / "decision.json").is_file())
+
+    def test_fcfs_plan_cannot_enable_diagnostic_profile(self):
+        self.initialize_remote(template="fcfs")
+        self.approve_topic()
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture):
+            plan = self.seal("plan", fields={"profile_budget": {"enabled": True, "max_seconds": 30, "criterion_id": "G1-01"}})
+        self.assertTrue((self.pilot.control / "rejected" / plan["id"] / "decision.json").is_file())
+        self.assertFalse(any(row["role"] == "review" for row in self.run["stages"]))
+
+    def test_profile_pair_retains_its_original_identity_across_repeated_repair(self):
+        self.initialize_remote()
+        budget = {"enabled": True, "max_seconds": 30, "criterion_id": "G1-01"}
+        baseline = self.start_remote_baseline(budget, budget)
+        spec = self.assignment(baseline)
+        self.assertEqual(spec["profile_max_seconds"], 30)
+        self.native.finish(self.pilot, baseline)
+        done = self.native.completed[baseline["id"]]
+        identity = {key: done[key] for key in ("run", "task", "dispatch")}
+        job = self.job(baseline)
+        target = engine.load(job / "inputs/execution-target.json")
+        contract, _ = remote_experiment.get_contract(job, target, identity, "profile")
+        raw = engine.encoded(dict(identity=identity, mode="profile", status="complete", profiled_component="decode",
+                                 workload="bounded", profiler="fixture", timing_denominator="elapsed", observations={"decode": 1}))
+        proof = dict(contract, exit_code=0, host="fixture", python="python3", raw_sha256=digest(raw))
+        pair = {"remote-profile.json": raw, "remote-profile-execution.json": remote_experiment.receipt_bytes(proof)}
+        full_names = ("results.json", "remote-execution.json", "SHA256SUMS", "evidence.json", "report.md")
+        full = {name: (job / "out" / name).read_bytes() for name in full_names}
+        for name, data in pair.items():
+            (job / "out" / name).write_bytes(data)
+
+        def exchange(_target, projected, action, **_kwargs):
+            self.assertEqual((projected, action), (contract, "collect"))
+            return {"state": "complete", "receipt": proof, "raw": base64.b64encode(raw).decode()}
+
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture), patch.object(
+            remote_experiment, "exchange", side_effect=exchange
+        ):
+            self.pilot.confirm_remote(self.pilot.lock(), spec, job, done)
+            swapped = job / "out/remote-profile.json"
+            swapped.write_bytes(b"swapped after checkpoint")
+            with self.assertRaises(ValueError):
+                admission.freeze(self.pilot.store, spec, job / "out", {
+                    **done, "completed": True, "message_id": done["mail_id"],
+                })
+            swapped.write_bytes(raw)
+            current = baseline
+            for _ in range(2):
+                with (self.job(current) / "out/report.md").open("a") as report:
+                    report.write("\n[missing](missing.json)\n")
+                self.advance()
+                failure = engine.load(self.pilot.control / "rejected" / current["id"] / "decision.json")
+                self.assertEqual(failure["profile_source"], {
+                    **identity, "session": done["session"], "files": {name: digest(data) for name, data in pair.items()},
+                })
+                if self.run.get("gate"):
+                    self.assertEqual(self.run["gate"]["choices"], ["revise", "stop"])
+                    self.decide("revise")
+                current = self.start("baseline")
+                self.native.finish(self.pilot, current)
+                current_job = self.job(current)
+                for name, data in pair.items():
+                    self.assertEqual((current_job / "inputs/prior-delivery" / name).read_bytes(), data)
+                repair = self.assignment(current)
+                with self.assertRaises(ValueError):
+                    remote_experiment.get_contract(current_job, target, identity, "profile")
+                self.assertEqual(repair["profile_source"], failure["profile_source"])
+                for name, data in {**pair, **full}.items():
+                    (current_job / "out" / name).write_bytes(data)
+            self.advance()
+        receipt = engine.sealed_receipt(self.root, engine.latest(self.state(), "baseline"))
+        self.assertEqual(receipt["remote_profile"]["identity"], identity)
+        self.assertEqual({name: receipt["files"][name] for name in pair}, {name: digest(data) for name, data in pair.items()})
+        self.assertNotIn("profile_enabled", self.assignment(self.start("replication")))
+
+    @unittest.skipUnless(os.name == "posix", "symlink fixture")
+    def test_quiescent_invalid_profile_is_optional_and_bad_claim_keeps_full_checkpoint(self):
+        self.initialize_remote()
+        budget = {"enabled": True, "max_seconds": 30, "criterion_id": "G1-01"}
+        baseline = self.start_remote_baseline(budget, budget)
+        self.native.finish(self.pilot, baseline)
+        job = self.job(baseline)
+        done = self.native.completed[baseline["id"]]
+        spec = self.assignment(baseline)
+        # The bridge supplies a terminal profile reply after the formal checkpoint is written.
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture), patch.object(
+            remote_experiment, "exchange", return_value={"state": "invalid", "reason": "profile checksum changed"}
+        ):
+            self.pilot.confirm_remote(self.pilot.lock(), spec, job, done)
+            (job / "out/remote-profile.json").symlink_to(job / "out/results.json")
+            self.advance()
+        rejected = engine.load(self.pilot.control / "rejected" / baseline["id"] / "decision.json")
+        self.assertEqual(rejected["measurement_source"]["task"], done["task"])
+        self.assertNotIn("profile_source", rejected)
+        repair = self.start("baseline")
+        self.assertFalse((self.job(repair) / "inputs/prior-delivery/remote-profile.json").exists())
+
+    def check_formal_settlement(self, completion, *, polluted=False):
+        self.initialize_remote()
+        baseline = self.start_remote_baseline()
+        self.native.finish(self.pilot, baseline)
+        job = self.job(baseline)
+        done = self.native.completed[baseline["id"]]
+        if completion == "dispatch":
+            driver = NativeDriver(self.pilot.control, invoke=lambda *_a: {"dispatch": {
+                "id": done["dispatch"], "taskId": done["task"], "runId": done["run"], "status": "failed",
+            }})
+            save(driver.file(baseline["id"], "start"), {
+                "taskId": done["task"], "dispatchId": done["dispatch"], "session": done["session"],
+            })
+            self.native.completed[baseline["id"]] = driver.status(baseline["id"])
+        elif completion == "worker":
+            done.update(native_status="failed", outcome="failed")
+        identity = {key: done[key] for key in ("run", "task", "dispatch")}
+        contract, _ = remote_experiment.get_contract(job, engine.load(job / "inputs/execution-target.json"), identity, "full")
+        result = (job / "out/results.json").read_bytes()
+        proof = dict(contract, raw_sha256=digest(result), exit_code=0, host="fixture", python="python3")
+        completed = {"state": "complete", "receipt": proof, "raw": base64.b64encode(result).decode()}
+
+        def apply_reply(payload, code=0):
+            script = f"import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write({payload!r}); sys.exit({code})"
+            with patch.object(remote_experiment, "ssh_argv", return_value=[sys.executable, "-B", "-c", script]):
+                return engine.operate(self.root, "collect", {})
+
+        rejected = self.pilot.control / "rejected" / baseline["id"] / "decision.json"
+        if completion != "completed":
+            for payload, code in [(b"SSH welcome banner", 0), (b'{"state":"complete"}', 0),
+                                  (b'{"state":"failed"}', 0), (b"", 255), (b'{"state":"absent"}', 0),
+                                  (json.dumps(completed).encode(), 0)]:
+                self.assertEqual(apply_reply(payload, code)["status"], "blocked")
+                self.assertFalse(rejected.exists())
+            self.assertEqual(apply_reply(b'{"state":"pending"}')["status"], "running")
+        reply = {"state": "failed", "reason": "supervisor abandoned"} if completion == "worker" else {
+            "state": "invalid", "reason": "remote result changed after completion",
+        }
+        if polluted:
+            marked = engine.encoded({**json.loads(result), "profiled": True})
+            reply = {**completed, "raw": base64.b64encode(marked).decode(),
+                     "receipt": {**proof, "raw_sha256": digest(marked)}}
+        state = apply_reply(json.dumps(reply).encode())
+        self.assertEqual((state["gate"]["id"], state["gate"]["choices"]), ("review_budget", ["stop"]))
+        self.assertNotIn("measurement_source", engine.load(rejected))
+        self.assertEqual(sum(row["role"] == "baseline" for row in state["stages"]), 1)
+
+    def test_failed_dispatch_uses_only_valid_quiescent_terminal_remote_envelopes(self):
+        self.check_formal_settlement("dispatch")
+
+    def test_failed_worker_done_uses_only_valid_quiescent_terminal_remote_envelopes(self):
+        self.check_formal_settlement("worker")
+
+    def test_formal_pollution_cannot_be_repaired_with_a_clean_looking_local_copy(self):
+        self.check_formal_settlement("completed", polluted=True)
+
+    def test_quiescent_invalid_formal_result_stops_even_after_successful_worker(self):
+        self.check_formal_settlement("completed")
+
+    def test_guarded_local_pollution_is_rejected_at_all_publication_boundaries(self):
+        self.initialize()
+        self.approve_topic()
+        self.seal("plan")
+        self.seal("review")
+        row = self.start("baseline")
+        self.native.finish(self.pilot, row)
+        out = self.job(row) / "out"
+        path = out / "results.json"
+        path.write_bytes(engine.encoded({**engine.load(path), "profiled": True}))
+        raw_sha = digest(path.read_bytes())
+        (out / "SHA256SUMS").write_text(raw_sha + "  results.json\n")
+        manifest = engine.load(out / "evidence.json")
+        for item in manifest["items"]:
+            item["sha256"] = digest((out / item["path"]).read_bytes())
+        (out / "evidence.json").write_bytes(engine.encoded(manifest))
+        spec = self.assignment(row)
+        done = self.native.completed[row["id"]]
+        with self.assertRaisesRegex(ValueError, "profiled"):
+            evidence.check_measurement(out, {item["id"]: item for item in manifest["items"]}, spec, done)
+        with self.assertRaisesRegex(ValueError, "profiled"):
+            admission.freeze(self.pilot.store, spec, out, {**done, "completed": True, "message_id": done["mail_id"]})
+        with self.assertRaisesRegex(ValueError, "profiled"):
+            self.pilot.settle(row["id"])
+        rejected = self.pilot.control / "rejected" / row["id"] / "decision.json"
+        self.assertNotIn("measurement_source", engine.load(rejected))
+
+    def test_remote_verification_waits_for_approval_of_the_same_candidate(self):
+        self.initialize_remote()
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture_with_environment):
             self.approve_topic()
             self.develop()
             self.seal("design")
@@ -1977,6 +2303,8 @@ class CandidateWorkflow(unittest.TestCase):
             self.assertEqual(gate["id"], "G3")
             self.assertEqual(gate["choices"], ["deliver", "revise", "revise_design", "archive"])
             self.assertEqual(gate["analysisStageId"], verified["id"])
+            self.assertIn("source_base_provenance", gate["summary"])
+            self.assertIn("baseline_source_dirty", gate["summary"])
             self.assertFalse(any(row["role"] == "assessment" for row in self.run["stages"]))
             self.assertEqual([(entry["stage"], entry["kind"]) for entry in self.ledger()[-6:]], [
                 (rejected["id"], "candidate"), (rejected_review["id"], "code_review"),
@@ -1992,12 +2320,17 @@ class CandidateWorkflow(unittest.TestCase):
             self.assertIn("met", delivery)
             self.assertIn("fixture record", delivery)
             self.assertIn("verification-log", delivery)
+            self.assertIn(self.assignment(verified)["candidate"]["tree"], delivery)
             state = self.state()
             stage = engine.stage_by_id(state, verified["id"])
             engine.finish_phase(self.root, state, [stage])
             self.assertEqual(stage["artifacts"].count("delivery-summary.md"), 1)
             self.assertEqual(stage["deliverySummarySha"], digest(delivery.encode()))
             self.assertEqual(sum(r["kind"] == "clean_delivery" for r in state["ledger"]), 1)
+            replication = self.stage("replication")
+            g2 = engine.operate(self.root, "artifact", {"stageId": replication["id"], "name": "baseline-comparison.md"})["text"]
+            self.assertIn("cuda_visible_devices", g2)
+            self.assertIn("cuda_visible_devices", next(entry["summary"] for entry in self.ledger() if entry["kind"] == "baseline"))
             report = self.root / "comparisons" / (verified["id"] + "-delivery.md")
             report.write_text("tampered")
             with self.assertRaisesRegex(ValueError, "delivery summary changed"):
@@ -2011,6 +2344,29 @@ class CandidateWorkflow(unittest.TestCase):
             self.assert_parent(meta_review, "candidate_verification", verified)
             self.assertEqual((self.job(meta_review) / "inputs/experiments.tsv").read_bytes(),
                              experiment_ledger.read_ledger_bytes(self.state()))
+
+    def test_ssh_assessment_environment_uses_the_baseline_pinned_by_verification(self):
+        self.initialize_remote()
+        with patch.object(remote_experiment, "fetch_result", side_effect=self.fetch_fixture_with_environment):
+            self.approve_topic()
+            self.develop()
+            self.seal("design")
+            self.seal("design_review")
+            self.seal("implementation")
+            self.seal("code_review")
+            verified = self.seal("candidate_verification", verification="failed")
+        state = self.state()
+        state["stages"].append({"id": "later-baseline", "role": "baseline", "status": "sealed", "sha256": "a" * 64})
+        self.write_state(state)
+        assessment = self.seal("assessment")
+        note = (self.job(assessment) / "inputs/environment-check.md").read_text()
+        candidate_tree = self.assignment(verified)["candidate"]["tree"]
+        for field in ("source_base_provenance", "baseline_source_dirty"):
+            self.assertIn(field, note)
+            self.assertIn(field, self.ledger()[-1]["summary"])
+            self.assertIn(field, self.run["gate"]["summary"])
+        self.assertIn(candidate_tree, note)
+        self.assertEqual(self.run["gate"]["choices"], ["revise", "revise_design", "archive"])
 
     def test_g3_feedback_and_redesign_restart_from_the_base(self):
         self.initialize()
@@ -2290,7 +2646,9 @@ class CandidateWorkflow(unittest.TestCase):
         self.assertEqual(engine.load(inputs / "arbiter-unblinding.json"), pair["blindSlots"])
         self.assertTrue((inputs / "arbiter/report.md").is_file())
         self.assertTrue((inputs / "arbiter/handoff.json").is_file())
-        self.assertEqual(set(tree_files(inputs / "references")), {"benchmark-checklist.md", "arbiter-graft-guide.md"})
+        self.assertEqual(set(tree_files(inputs / "references")), {
+            "benchmark-checklist.md", "arbiter-graft-guide.md", "inference-engine-guide.md",
+        })
 
     def test_dual_design_snapshot_and_anonymous_arbitration(self):
         self.check_design_packet_and_arbiter("dual")
@@ -2695,6 +3053,7 @@ class CandidateTransport(unittest.TestCase):
                 "source=Path(os.environ['ORCA_SOURCE_ROOT'])\n"
                 "assert (source/'behavior.txt').read_text()=='candidate'\n"
                 "Path(args['--out']).write_text(json.dumps(dict(mode='full',status='complete',"
+                "profiled=True,"
                 "candidate=os.environ['ORCA_CANDIDATE_SHA'],"
                 "identity={k:args['--'+k] for k in ('run','task','dispatch')})))\n"
             )
@@ -2729,14 +3088,192 @@ class CandidateTransport(unittest.TestCase):
                 raw, receipt = remote_experiment.fetch_result(job, target, identity)
                 self.assertEqual(first, again)
                 self.assertEqual(receipt, again)
+                self.assertNotIn("guardrails", receipt)
+                self.assertTrue(json.loads(raw)["profiled"])
                 self.assertEqual(json.loads(raw)["candidate"], sha)
                 self.assertEqual((source / "behavior.txt").read_text(), "baseline")
                 (job / "inputs/candidate/candidate.patch").write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "patch"):
                     remote_experiment.deliver(job, "run", identity, "full", 0)
                 self.assertEqual(
-                    len(list((root / "remote/.orca-vllm-experiments").iterdir())), 1
+                    len([path for path in (root / "remote/.orca-vllm-experiments").iterdir() if path.is_dir()]), 1
                 )
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX SSH runner")
+class RemoteProcessLeases(unittest.TestCase):
+    def wait_for(self, predicate):
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            if value := predicate():
+                return value
+            time.sleep(0.03)
+        self.fail("remote process did not reach the expected state")
+
+    def test_environment_capture_ignores_inherited_git_routing_and_preserves_cuda_mask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine.git(root, "init", "-q")
+            tracked = root / "tracked"
+            tracked.write_text("base")
+            engine.git(root, "add", tracked.name)
+            engine.git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                       "commit", "-qm", "Base")
+            head = engine.git(root, "rev-parse", "HEAD").decode().strip()
+            tracked.write_text("changed")
+            nested = root / "nested"
+            nested.mkdir()
+            env = dict(os.environ, GIT_DIR=str(root / ".git"), GIT_CEILING_DIRECTORIES=str(nested))
+            env.pop("CUDA_VISIBLE_DEVICES", None)
+            hidden = remote_worker.capture_environment(env, str(nested), None)
+            self.assertEqual(hidden["source"], {"kind": "unavailable"})
+            self.assertEqual(hidden["cuda_visible_devices"], {"status": "unset"})
+            env["GIT_DIR"] = str(root / "missing-git-dir")
+            for mask in ("", "0"):
+                observation = remote_worker.capture_environment(dict(env, CUDA_VISIBLE_DEVICES=mask), str(root), None)
+                self.assertEqual(observation["cuda_visible_devices"], {"status": "set", "value": mask})
+                self.assertEqual(observation["source"], {"kind": "checkout", "head": head, "dirty": True})
+
+    def test_watchdog_outlives_supervisor_and_full_launch_reconciles_its_workdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = b"""import json, os, sys, time
+from pathlib import Path
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+mode = args['--mode']
+if mode == 'profile':
+    assert os.environ['ORCA_PROFILE_MODE'] == '1'
+    attempt = json.loads(Path('.attempt.lock').read_bytes())
+    assert attempt == json.loads(Path('../.runner.lock').read_bytes())
+    assert attempt['pgid'] == os.getpgrp() == os.getpid() and attempt['start_token']
+    assert attempt['attempt_token'] == os.environ['ORCA_ATTEMPT_ID']
+    assert attempt['deadline'] > attempt['started_at']
+    Path('exec.ready').write_text(str(os.getppid()))
+    while True:
+        time.sleep(1)
+assert 'ORCA_PROFILE_MODE' not in os.environ
+assert 'VLLM_TORCH_PROFILER_DIR' not in os.environ
+identity = {k: args['--'+k] for k in ('run', 'task', 'dispatch')}
+Path(args['--out']).write_text(json.dumps(dict(mode=mode, status='complete', identity=identity)))
+"""
+            common = dict(stage="baseline", kind="baseline", guardrails=True, identity={
+                "run": "run", "task": "task", "dispatch": "dispatch",
+            }, source_root=None, bench_sha256=digest(bench), facts_sha256={})
+            profile = dict(common, mode="profile", profile_timeout_seconds=4)
+            full = dict(common, mode="full")
+
+            def exchange(contract, action="start"):
+                files = {"bench.py": bench} if action == "start" else None
+                return remote_experiment.exchange({"workdir": str(root), "python": sys.executable},
+                                                   contract, action, files, raise_on_failed=False)
+
+            workdir = root / ".orca-vllm-experiments"
+            directory = workdir / remote_worker.identity_key(profile)
+            full_dir = workdir / remote_worker.identity_key(full)
+            with patch.dict(os.environ, {"ORCA_PROFILE_MODE": "1", "VLLM_TORCH_PROFILER_DIR": "test"}), patch.object(
+                remote_experiment, "ssh_argv", side_effect=lambda _target, argv: argv
+            ):
+                self.assertEqual(exchange(profile)["state"], "pending")
+                ready = directory / "exec.ready"
+                try:
+                    runner = int(self.wait_for(lambda: ready.read_text() if ready.exists() else None))
+                    meta_bytes = (workdir / ".runner.lock").read_bytes()
+                    meta = json.loads(meta_bytes)
+                    self.assertTrue("--watchdog " + str(directory.resolve()) in remote_worker._ps("-axww", "-o", "command="))
+                    self.assertEqual(exchange(full)["state"], "busy")
+                    self.assertFalse(full_dir.exists())
+                    (directory / "contract.json").write_bytes(b"invalid")
+                    self.assertEqual(exchange(profile)["state"], "pending")
+                    os.kill(runner, signal.SIGKILL)
+                    def supervision_released():
+                        try:
+                            fd = remote_worker._acquire(directory / ".attempt.lock")
+                        except BlockingIOError:
+                            return False
+                        os.close(fd)
+                        return True
+
+                    self.wait_for(supervision_released)
+                    with self.assertRaises(BlockingIOError):
+                        remote_worker._acquire(workdir / ".runner.lock")
+                    failed = directory / "failed.json"
+                    self.wait_for(failed.is_file)
+                    self.assertEqual((workdir / ".runner.lock").read_bytes(), meta_bytes)
+                    self.assertEqual((directory / ".attempt.lock").read_bytes(), b"")
+                    self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "dead")
+                    self.assertIn(exchange(full)["state"], ("pending", "complete"))
+                    self.wait_for((full_dir / "receipt.json").is_file)
+                    def collect_full():
+                        reply = exchange(full, "collect")
+                        return reply if reply["state"] != "pending" else None
+
+                    reply = self.wait_for(collect_full)
+                    self.assertEqual(reply["state"], "complete")
+                    self.assertIn("environment", reply["receipt"])
+                    self.assertEqual(exchange(profile, "collect")["state"], "invalid")
+                    (full_dir / "results.json").write_bytes(b"changed")
+                    self.assertEqual(exchange(full, "collect")["state"], "invalid")
+                finally:
+                    lease = workdir / ".runner.lock"
+                    if lease.exists() and (raw := lease.read_bytes()):
+                        attempt = json.loads(raw)
+                        if remote_worker._pgid_owned_by_attempt(attempt) == "owned":
+                            os.killpg(attempt["pgid"], signal.SIGKILL)
+
+    def test_single_thread_zombie_does_not_hold_orphaned_workdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+                                     stdin=subprocess.PIPE, start_new_session=True)
+            try:
+                token = remote_worker._pid_start_token(child.pid)
+                child.stdin.close()
+                self.wait_for(lambda: (sample and any(pid == child.pid and state.startswith("Z") and threads == 1
+                                                       for pid, state, threads, _ in sample[0]))
+                              if (sample := remote_worker._sample_pgid(child.pid)) else None)
+                root = Path(tmp)
+                fd = remote_worker._acquire(root / ".runner.lock")
+                remote_worker._write_lease(fd, dict(pgid=child.pid, pid=child.pid,
+                                                   start_token=token, attempt_token="fixture"))
+                os.close(fd)
+                fd = remote_worker._workdir_lease(root)
+                try:
+                    self.assertIsNone(remote_worker._lease_meta(fd))
+                finally:
+                    os.close(fd)
+            finally:
+                child.wait(timeout=5)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs thread-group fixture")
+    def test_linux_zombie_leader_with_executing_thread_owns_its_group(self):
+        child = subprocess.Popen([sys.executable, "-B", "-c",
+                                  "import ctypes, threading, time; threading.Thread(target=time.sleep, args=(25,)).start(); "
+                                  "ctypes.CDLL(None).pthread_exit(None)"], start_new_session=True)
+        try:
+            def zombie_leader():
+                group, state, threads, token = remote_worker._linux_stat(child.pid)
+                return token if group == child.pid and state == "Z" and threads == 2 else None
+
+            token = self.wait_for(zombie_leader)
+            meta = dict(pgid=child.pid, pid=child.pid, start_token=token, attempt_token="fixture")
+            self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "owned")
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+    def test_unstable_zombie_membership_and_empty_snapshot_remain_unresolved(self):
+        pid = 99999
+        meta = dict(pgid=pid, pid=pid, start_token="first", attempt_token="fixture")
+        zombie = (pid, "Z", 1, "first")
+        with patch.object(remote_worker.os, "killpg"), patch.object(remote_worker, "_sample_pgid") as sample:
+            sample.return_value = ([], 0)
+            self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "unresolved")
+            sample.side_effect = [([zombie], 0), ([(pid, "Z", 2, "first")], 0)]
+            self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "owned")
+            sample.side_effect = [([zombie], 0), ([(pid + 1, "R", 1, "replacement")], 1)]
+            with patch.object(remote_worker, "_attempt_environment", return_value=True):
+                self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "owned")
+            sample.side_effect = [([zombie], 0)] + [([zombie], 1)] * 3
+            self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "unresolved")
 
 
 if __name__ == "__main__":

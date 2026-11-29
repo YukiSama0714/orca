@@ -62,6 +62,16 @@ def render_stage_prompt(job, spec, data, *, repair, remote, fix):
                 action += '审核无法烟测可据实退回。'
     if kind in SMOKE_REVIEWERS and spec.get('review_proof_basis'):
         action += '\n烟测环境不可用且无已证实的阻断项时，用 smoke_unavailable、operational_reason 和 not_run 烟测日志提交技术补件。'
+    if spec.get('profile_enabled') is True:
+        if repair:
+            action += (' 若 prior-delivery 有已核验的 remote-profile.json 和 remote-profile-execution.json，'
+                       '可将两份逐字节复制到 out/，也可一并省略并删除 evidence.json 和 report.md 内的对应引用。'
+                       '本单禁止启动新的 profile。')
+        elif remote:
+            action += (f' 已批准独立诊断 profiling，上限 {spec["profile_max_seconds"]} 秒。'
+                       '需要时运行 python3 -B remote_experiment.py profile --task 本任务Task --dispatch 本任务Dispatch。'
+                       '提交诊断时，用 evidence.py 登记 remote-profile.json 并在 report.md 引用。'
+                       'remote-profile-execution.json 会一同封存。')
     proof = ('没有随包证据时可省略 evidence.json。' if MANIFEST not in spec['files']
              else '按 assignment.json 提交证据清单。')
     if not spec['evidence_required'] and MANIFEST in spec['files']:

@@ -6,6 +6,7 @@ import re
 import sys
 
 from admission import safe_file
+from comparison import environment_note
 from development import checkout, git
 from experiment_ledger import read_ledger_bytes
 from materials import digest, immutable, physical_subdir
@@ -46,6 +47,15 @@ def sealed_file(root, row, receipt, name):
     raw = safe_file(package(root, row) / "files", name).read_bytes()
     require(digest(raw) == receipt["files"][name], "sealed artifact changed: " + name)
     return raw
+
+
+def candidate_environment_note(root, state, verified_row):
+    verification = sealed_receipt(root, verified_row)
+    ref = verification["parents"]["baseline"]
+    baseline_row = stage_by_id(state, ref["stage"])
+    require(baseline_row["sha256"] == ref["sha256"], "verification's pinned baseline receipt changed")
+    return environment_note(sealed_receipt(root, baseline_row), verification,
+                            right_label="candidate", compare_candidate_base=True)
 
 
 def blind_slots(root, state, pair):
@@ -224,6 +234,11 @@ def prepare_task(root, pilot, state, row, *, lock=None):
             raw = safe_file(root / "comparisons", replication["id"] + ext).read_bytes()
             require(digest(raw) == replication[sha], "baseline comparison changed")
             inputs[name] = raw
+    if role == "assessment" and has_capability(lock, "inference_engine_guardrails"):
+        verification = stage_by_id(state, row["parents"]["verification"])
+        lines, _ = candidate_environment_note(root, state, verification)
+        if lines:
+            inputs["environment-check.md"] = ("\n".join(lines).lstrip("\n") + "\n").encode()
     if state["template"] == "fcfs" and role == "plan" and "previous_plan" not in row["parents"]:
         inputs["reuse/bench.py"] = (BUNDLE / "experiments/fcfs/bench.py").read_bytes()
     if design_smoke and not lock.get("execution_target_sha256"):

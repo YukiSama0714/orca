@@ -9,7 +9,7 @@ import subprocess
 import uuid
 
 from materials import digest, immutable
-from stage_catalog import MODELS, model_route
+from stage_catalog import MEASUREMENT_KINDS, MODELS, model_route
 
 SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
@@ -271,6 +271,14 @@ class NativeDriver:
         terminal = d.get("status")
         session = dispatch_session(d)
         if terminal in ("failed", "abandoned", "canceled", "cancelled", "stopped"):
+            spec_path = self.path.parent / "specs" / (stage + ".json")
+            if spec_path.is_file():
+                spec = load(spec_path)
+                if (spec.get("inference_engine_guardrails") is True and spec.get("execution_target_sha256")
+                        and spec["kind"] in MEASUREMENT_KINDS and "technical_repair" not in spec):
+                    return dict(run=self.meta["run"], stage=stage, task=task, dispatch=dispatch,
+                                session=session or start.get("session") or "",
+                                native_status=str(terminal), outcome="failed")
             raise RuntimeError(
                 "Native Dispatch " + dispatch + " ended: " + str(terminal)
             )

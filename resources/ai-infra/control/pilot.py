@@ -1,24 +1,25 @@
 """One checked entry point for the local Orca baseline workflow."""
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 BUNDLE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BUNDLE / 'tooling'))
 import admission
 import dispatch_lineage
-from evidence import MANIFEST, required_ids
+from evidence import MANIFEST, check_unprofiled, required_ids
 from materials import checked_name, digest, immutable, install_inputs, physical_subdir, tree_files
 import plan_head
 import development
 from comparison import IDENTITY_FIELDS
 from stage_catalog import (
-    ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS,
-    ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS, STAGE_REFERENCES,
-    has_capability, remote_kind, stage_parent_bounds,
+    ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, ENGINE_GUIDE, ENGINE_GUIDE_STAGES,
+    FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, PROFILE_FILES, ROLES, SMOKE_AUTHORS, SMOKE_REVIEWERS,
+    STAGE_REFERENCES, has_capability, profile_claim_names, remote_kind, stage_parent_bounds,
 )
 from stage_prompts import render_stage_prompt
 
@@ -55,6 +56,24 @@ def log_once(path, record):
         immutable(path, encoded(dict(record, at=now())))
 
 
+def replace_unlocked(path, data):
+    require(not path.parent.is_symlink() and not path.is_symlink(), 'symlink in unfinished initialization: '+str(path))
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    draft = Path(temp.name)
+    try:
+        with temp:
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+
+
+def identity_of(source):
+    return {k: source[k] for k in ('run', 'task', 'dispatch')}
+
+
 class Pilot:
     def __init__(self, root, native=None, bundle=BUNDLE):
         self.root = Path(root).resolve()
@@ -81,6 +100,8 @@ class Pilot:
                        reuse_request=reuse_request, execution_target_sha256=digest(target) if target is not None else None)
         lock_path = self.control/'input-lock.json'
         resume = lock_path.exists() or lock_path.is_symlink()
+        initialized = self.control/'initialized.json'
+        require(resume or not (initialized.exists() or initialized.is_symlink()), 'initialized Run is missing its input lock')
         anchor_path = self.store/'anchor/anchor.json'
         if anchor_path.exists() or anchor_path.is_symlink():
             require(load(admission.safe_file(self.root, 'control/store/anchor/anchor.json')).get('workflow_version') == '1.9',
@@ -110,7 +131,6 @@ class Pilot:
             require(lock.get('workflow_version') == '1.9',
                     'use the original pilot for this older Run or initialize a new Run')
             require(all(lock.get(k) == v for k, v in request.items()), 'initialization request differs from input-lock.json')
-            initialized = self.control/'initialized.json'
             if initialized.exists() or initialized.is_symlink():
                 require(load(admission.safe_file(self.root, 'control/initialized.json'))['input_lock_sha256'] == digest(lock_bytes),
                         'run input lock changed')
@@ -140,17 +160,18 @@ class Pilot:
         require(not (store/'anchor').is_symlink(), 'store anchor cannot be a symlink')
         self.work.mkdir(parents=True, exist_ok=True)
         install_inputs(self.work/'facts', fact_files)
+        install_control = immutable if resume else replace_unlocked
         role_path = physical_subdir(self.control, 'roles')
         for name, data in role_files.items():
-            immutable(role_path/checked_name(name+'.md'),data)
+            install_control(role_path/checked_name(name+'.md'),data)
         if references:
             reference_path = physical_subdir(self.control, 'references')
             for name, content in references.items():
-                immutable(reference_path/checked_name(name),content)
+                install_control(reference_path/checked_name(name),content)
         frozen_goal = physical_subdir(self.work, 'common')/'goal.md'
         immutable(frozen_goal, goal_bytes)
         for name,content in helpers.items():
-            immutable(self.control/checked_name(name),content)
+            install_control(self.control/checked_name(name),content)
         anchor = admission.init(store, meta['run'], frozen_goal, workflow, target, restore_missing=resume)
         immutable(lock_path, lock_bytes)
         immutable(self.control/'run-meta.json', encoded(meta))
@@ -200,6 +221,8 @@ class Pilot:
         if has_capability(data, 'reference_guides'):
             for name in STAGE_REFERENCES.get(kind, ()):
                 inputs['references/'+name] = self.reference_guide(data, name)
+        if has_capability(data, 'inference_engine_guardrails') and kind in ENGINE_GUIDE_STAGES:
+            inputs['references/'+ENGINE_GUIDE] = self.reference_guide(data, ENGINE_GUIDE)
         if data.get('execution_target_sha256') and remote_kind(kind, has_capability(data, 'design_smoke')):
             target=admission.safe_file(self.store/'anchor','execution-target.json').read_bytes()
             require(digest(target)==data['execution_target_sha256'], 'frozen SSH target changed')
@@ -214,7 +237,7 @@ class Pilot:
     def inputs(self, data, spec, extra):
         mounted=self.initial_inputs(data,spec['kind'])
         guides = has_capability(data, 'reference_guides')
-        if guides:
+        if guides or has_capability(data, 'inference_engine_guardrails'):
             require(not any(name.startswith('references/') for name in extra), 'reference guides must come from the input lock')
         mounted.update(extra)
         if guides and spec['kind'] in ('plan', 'design') and 'arbiter' in spec['parents']:
@@ -274,6 +297,20 @@ class Pilot:
                     {'array': 'measurements', 'identity_fields': list(IDENTITY_FIELDS), 'numeric_field': 'value'}
                     if spec['template']=='vllm' else {'protocol': 'inputs/facts/FCFS-CONTRACT.md'}
                 )
+        if supplied and "criteria.json" in supplied:
+            spec["criteria_ids"]=[r["id"] for r in json.loads(supplied["criteria.json"])]
+        if has_capability(data, 'inference_engine_guardrails'):
+            spec['inference_engine_guardrails'] = True
+            if kind == 'baseline' and spec.get('template') == 'vllm' and remote:
+                budget = admission.sealed_handoff(self.store, refs['plan']).get('profile_budget')
+                approved = admission.sealed_handoff(self.store, refs['approval']).get('profile_budget_approved')
+                if isinstance(budget, dict) and budget == approved and budget.get('enabled') is True:
+                    try:
+                        admission.validate_profile_budget(budget, spec.get('criteria_ids', []))
+                    except ValueError:
+                        pass
+                    else:
+                        spec.update(profile_enabled=True, profile_max_seconds=budget['max_seconds'])
         if data.get('execution_target_sha256'):
             spec['execution_target_sha256'] = data['execution_target_sha256']
             if remote:
@@ -297,8 +334,18 @@ class Pilot:
             require(old['kind']==kind and old['parents']==refs and old['run']==spec['run'], 'repair would change assigned inputs or role')
             require(not (self.store/'stages'/repair).exists(), 'original has already been accepted')
             spec['technical_repair']={k:failure[k] for k in ('stage','task','dispatch','session','reason','files')}
+            if spec.get('profile_enabled') and 'profile_source' in failure:
+                original = failure['profile_source']
+                require(original['run']==spec['run'] and original['session']==failure['session']
+                        and original['files']=={n:failure['files'][n] for n in PROFILE_FILES}
+                        and original == old.get('profile_source', original),
+                        'rejected profile identity or bytes changed')
+                admission.profile_proof(self.store,old,original['files'],original)
+                spec['profile_source']=original
             snap=self.control/'rejected'/repair/'files'
             for n,sha in failure['files'].items():
+                if spec.get('inference_engine_guardrails') and n in PROFILE_FILES and 'profile_source' not in spec:
+                    continue
                 b=admission.safe_file(snap,n).read_bytes()
                 require(digest(b)==sha,'rejected submission changed')
                 correction['prior-delivery/'+n]=b
@@ -329,8 +376,6 @@ class Pilot:
             if 'previous_review' in parents:
                 require(follow and (repair or follow==parents['previous_review']),'review revision must use the original reviewer')
         correction.update(supplied or {})
-        if supplied and "criteria.json" in supplied:
-            spec["criteria_ids"]=[r["id"] for r in json.loads(supplied["criteria.json"])]
         if supplied and "checkout.json" in supplied:
             spec["checkout"]=json.loads(supplied["checkout.json"])
         if design_smoke and not remote:
@@ -376,11 +421,14 @@ class Pilot:
         return self.transport().dispatch(stage,route or profile,prompt_path,list(dict.fromkeys(parents.values())),follow)
 
     def reject(self, spec, job, done, error):
+        from remote_experiment import RemoteFormalFailure
+
         stage=spec['stage']
         dest=self.control/'rejected'/stage
         dest.mkdir(parents=True,exist_ok=True)
         # Save only assigned outputs and evidence explicitly identified by this producer.
         names=set(spec['files'])
+        guarded = spec.get('inference_engine_guardrails') is True
         if spec.get('execution_target_sha256') and (spec['kind'] in SMOKE_AUTHORS or spec['kind'] in SMOKE_REVIEWERS):
             names.update(('remote-smoke.json','remote-smoke-execution.json'))
         try:
@@ -391,6 +439,8 @@ class Pilot:
                 names.add(link['path'])
         except (ValueError,OSError,KeyError,TypeError):
             pass
+        if guarded and spec.get('profile_enabled') is True and profile_claim_names(job/'out', names):
+            names.update(PROFILE_FILES)
         files={}
         for name in sorted(names):
             try:
@@ -400,20 +450,135 @@ class Pilot:
             files[name]=digest(b)
         row={k:done[k] for k in ('run','stage','task','dispatch','session')}
         row.update(reason=str(error),files=files)
-        if spec['kind'] in ('baseline','replication','candidate_verification') and 'results.json' in files:
+        if spec['kind'] in MEASUREMENT_KINDS and 'results.json' in files and not isinstance(error, RemoteFormalFailure):
             original=spec.get('measurement_source') or {k:row[k] for k in ('run','task','dispatch','session')}
             try:
                 raw=load(dest/'files/results.json')
-                ok=isinstance(raw,dict) and raw.get('identity')=={k:original[k] for k in ('run','task','dispatch')} and raw.get('mode')=='full' and raw.get('status')=='complete'
+                ok=isinstance(raw,dict) and raw.get('identity')==identity_of(original) and raw.get('mode')=='full' and raw.get('status')=='complete'
+                if guarded:
+                    check_unprofiled(spec, raw)
+                    if spec.get('execution_target_sha256'):
+                        checkpoint = load(admission.safe_file(self.store, 'remote-verifications/'+stage+'.json'))
+                        ok = (ok and checkpoint['assignment_sha256']==digest(admission.encode(spec))
+                              and checkpoint['receipt']['raw_sha256']==files['results.json'])
                 prior=spec.get('technical_repair')
                 if ok and (not prior or prior['files']['results.json']==files['results.json']):
                     row['measurement_source']=original
-            except (ValueError,TypeError):
+            except (KeyError, OSError, ValueError, TypeError):
+                pass
+        if guarded and spec.get('profile_enabled') is True and set(PROFILE_FILES) <= files.keys():
+            original = spec.get('profile_source') or row
+            try:
+                profile_files = {name:files[name] for name in PROFILE_FILES}
+                admission.profile_proof(self.store,spec,profile_files,original)
+                require(not spec.get('technical_repair') or spec.get('profile_source', {}).get('files')==profile_files,
+                        'profile is outside the verified repair chain')
+                row['profile_source'] = {**identity_of(original), 'session':original['session'], 'files':profile_files}
+            except (KeyError, OSError, ValueError, TypeError):
                 pass
         log_once(dest/'decision.json',row)
 
+    def _remote_origin(self, spec, done, source, *, profile=False):
+        original, native = spec, done
+        identity = identity_of(source)
+        while identity_of(native) != identity:
+            rejected = original.get('technical_repair')
+            require(rejected and rejected['session']==done['session'],
+                    'claimed remote execution is outside this technical repair chain')
+            original = load(self.spec_file(rejected['stage']))
+            native = {'run':original['run'], **{k:rejected[k] for k in ('task','dispatch','session')}}
+            require(not profile or all(original.get(k)==spec.get(k) for k in (
+                'run', 'kind', 'parents', 'execution_target_sha256', 'execution_bench_sha256', 'profile_max_seconds',
+            )), 'profile repair changed its original assignment')
+        return original
+
+    def _build_remote_projection(self, data, origin, kind, job, target_bytes, facts, projection):
+        require(digest(target_bytes)==data['execution_target_sha256'],'frozen SSH target changed')
+        require({n:digest(b) for n,b in facts.items()}==data['facts'],'frozen facts changed')
+        immutable(projection/'assignment.json',encoded(origin))
+        immutable(projection/'inputs/execution-target.json',target_bytes)
+        install_inputs(projection/'inputs/facts',facts)
+        if kind in SMOKE_AUTHORS:
+            filename=SMOKE_AUTHORS[kind]
+            immutable(projection/'out'/filename,admission.safe_file(job/'out',filename).read_bytes())
+        else:
+            key='design' if kind=='candidate_verification' else SMOKE_REVIEWERS.get(kind,'plan')
+            filename=SMOKE_AUTHORS[key]
+            ref = origin['parents'][key]
+            plan = self.store/'stages'/ref['stage']
+            require(digest((plan/'receipt.json').read_bytes())==ref['sha256'],'approved plan changed')
+            script = admission.safe_file(plan/'files',filename).read_bytes()
+            require(digest(script)==origin['execution_bench_sha256'],'approved script changed')
+            immutable(projection/'inputs'/key/filename,script)
+        if kind=='candidate_verification':
+            candidate_ref=origin['parents']['candidate']
+            patch=admission.safe_file(self.store/'stages'/candidate_ref['stage']/'files','candidate.patch').read_bytes()
+            immutable(projection/'inputs/candidate/candidate.patch',patch)
+
+    def _fetch_remote(self, data, spec, job, done, mode, source=None):
+        from remote_experiment import collect_profile, fetch_result
+
+        source = source or done
+        origin = self._remote_origin(spec, done, source, profile=mode=='profile')
+        require(origin['kind']==spec['kind'] and origin['parents']==spec['parents']
+                and origin['execution_target_sha256']==data['execution_target_sha256'],
+                'remote source has different role, target, or input plan')
+        target_bytes=admission.safe_file(self.store/'anchor','execution-target.json').read_bytes()
+        facts=tree_files(self.work/'facts')
+        with TemporaryDirectory(dir=self.control,prefix='.remote-collect-') as tmp:
+            projection=Path(tmp)
+            self._build_remote_projection(data,origin,spec['kind'],job,target_bytes,facts,projection)
+            try:
+                target, identity = json.loads(target_bytes), identity_of(source)
+                if mode=='profile':
+                    return collect_profile(projection,target,identity)
+                return fetch_result(projection,target,identity,mode=mode)
+            except OSError as exc:
+                raise RuntimeError('SSH collection unavailable; retry settle for this stage: '+str(exc)) from exc
+
+    def _confirm_profile(self, data, spec, job, done, assignment_hash):
+        from remote_experiment import receipt_bytes, unpack
+
+        out = job/'out'
+        manifest_paths = []
+        try:
+            manifest = load(admission.safe_file(job,'out/'+MANIFEST))
+            manifest_paths = [item['path'] for item in manifest['items']]
+        except (KeyError, OSError, ValueError, TypeError):
+            pass
+        claimed = profile_claim_names(out, manifest_paths)
+        checkpoint = self.store/'remote-verifications'/(spec['stage']+'.profile.json')
+        source = spec.get('profile_source')
+
+        def local_files():
+            require(claimed <= set(PROFILE_FILES), 'profile evidence requires canonical filenames')
+            return {name:digest(admission.safe_file(job,'out/'+name).read_bytes()) for name in PROFILE_FILES}
+
+        if checkpoint.exists() or checkpoint.is_symlink():
+            require(load(admission.safe_file(self.store,'remote-verifications/'+checkpoint.name))['assignment_sha256']
+                    == assignment_hash, 'different profile assignment was already verified')
+            if claimed:
+                admission.profile_proof(self.store,spec,local_files(),source or done)
+            return
+        if spec.get('technical_repair'):
+            if not claimed:
+                return
+            require(source, 'technical repair cannot introduce new profile evidence')
+            require(source['run']==spec['run'] and source['session']==done['session'],
+                    'profile repair lost its original author')
+        contract, reply = self._fetch_remote(data,spec,job,done,'profile',source)
+        if not claimed:
+            return
+        require(reply['state']=='complete', 'claimed profile is '+reply['state']+': '+reply.get('reason','no completed diagnostic'))
+        raw, remote = unpack(contract,reply)
+        proof_bytes = receipt_bytes(remote)
+        files = local_files()
+        require(files==dict(zip(PROFILE_FILES,(digest(raw),digest(proof_bytes))))
+                and (not source or files==source['files']), 'profile evidence differs from verified diagnostic bytes')
+        immutable(checkpoint,encoded({'assignment_sha256':assignment_hash,'receipt':remote,'receipt_sha256':digest(proof_bytes)}))
+
     def confirm_remote(self, data, spec, job, done):
-        from remote_experiment import fetch_result, receipt_bytes
+        from remote_experiment import receipt_bytes
         kind = spec['kind']
         if kind in SMOKE_REVIEWERS and load(admission.safe_file(job,'out/handoff.json')).get('verdict')=='changes_requested':
             return
@@ -429,61 +594,23 @@ class Pilot:
                 path = job/'out'/name
                 if not path.exists() and not path.is_symlink():
                     missing.append(name)
-        if checkpoint.exists():
-            require(load(checkpoint)['assignment_sha256']==assignment_hash,'different remote assignment was already verified')
-            if not missing:
-                return
-        identity_keys=('run','task','dispatch')
-        source = spec.get('measurement_source') or done
-        if smoke:
-            proof = load(admission.safe_file(job/'out','remote-smoke-execution.json'))
-            source = proof['identity']
-        identity = {k:source[k] for k in identity_keys}
-        origin, native = spec, done
-        while any(native[k]!=identity[k] for k in identity_keys):
-            rejected = origin.get('technical_repair')
-            require(rejected and rejected['session']==done['session'],
-                    'claimed remote execution is outside this technical repair chain')
-            origin = load(self.spec_file(rejected['stage']))
-            native = {'run':origin['run'], **{k:rejected[k] for k in ('task','dispatch','session')}}
-        require(origin['kind']==kind and origin['parents']==spec['parents']
-                and origin['execution_target_sha256']==data['execution_target_sha256'],
-                'remote source has different role, target, or input plan')
-        target_bytes=admission.safe_file(self.store/'anchor','execution-target.json').read_bytes()
-        require(digest(target_bytes)==data['execution_target_sha256'],'frozen SSH target changed')
-        facts=tree_files(self.work/'facts')
-        require({n:digest(b) for n,b in facts.items()}==data['facts'],'frozen facts changed')
-        with TemporaryDirectory(dir=self.control,prefix='.remote-collect-') as tmp:
-            projection=Path(tmp)
-            immutable(projection/'assignment.json',encoded(origin))
-            immutable(projection/'inputs/execution-target.json',target_bytes)
-            install_inputs(projection/'inputs/facts',facts)
-            if kind in SMOKE_AUTHORS:
-                # The independent remote receipt must match the script finally offered for publication.
-                filename=SMOKE_AUTHORS[kind]
-                immutable(projection/'out'/filename,admission.safe_file(job/'out',filename).read_bytes())
-            else:
-                key='design' if kind=='candidate_verification' else SMOKE_REVIEWERS.get(kind,'plan')
-                filename=SMOKE_AUTHORS[key]
-                plan = self.store/'stages'/spec['parents'][key]['stage']
-                require(digest((plan/'receipt.json').read_bytes())==spec['parents'][key]['sha256'],'approved plan changed')
-                script = admission.safe_file(plan/'files',filename).read_bytes()
-                require(digest(script)==origin['execution_bench_sha256'],'approved script changed')
-                immutable(projection/'inputs'/key/filename,script)
-            if kind=='candidate_verification':
-                candidate_ref=origin['parents']['candidate']
-                patch=admission.safe_file(self.store/'stages'/candidate_ref['stage']/'files','candidate.patch').read_bytes()
-                immutable(projection/'inputs/candidate/candidate.patch',patch)
-            try:
-                raw, remote=fetch_result(projection,json.loads(target_bytes),identity, mode='smoke' if smoke else 'full')
-            except OSError as exc:
-                raise RuntimeError('SSH collection unavailable; retry settle for this stage: '+str(exc)) from exc
-        require(digest(raw)==remote['raw_sha256'],'remote collection returned inconsistent bytes')
-        proof_bytes = receipt_bytes(remote)
-        immutable(checkpoint,encoded({'assignment_sha256':assignment_hash,'receipt':remote,'receipt_sha256':digest(proof_bytes)}))
-        recovered = {'results.json':raw,'remote-execution.json':proof_bytes}
-        for name in missing:
-            immutable(job/'out'/name,recovered[name])
+        verified = checkpoint.exists() or checkpoint.is_symlink()
+        if verified:
+            require(load(admission.safe_file(self.store,'remote-verifications/'+checkpoint.name))['assignment_sha256']
+                    == assignment_hash, 'different remote assignment was already verified')
+        if not verified or missing:
+            source = spec.get('measurement_source')
+            if smoke:
+                source = load(admission.safe_file(job,'out/remote-smoke-execution.json'))['identity']
+            raw, remote = self._fetch_remote(data,spec,job,done,'smoke' if smoke else 'full',source)
+            require(digest(raw)==remote['raw_sha256'],'remote collection returned inconsistent bytes')
+            proof_bytes = receipt_bytes(remote)
+            immutable(checkpoint,encoded({'assignment_sha256':assignment_hash,'receipt':remote,'receipt_sha256':digest(proof_bytes)}))
+            recovered = {'results.json':raw,'remote-execution.json':proof_bytes}
+            for name in missing:
+                immutable(job/'out'/name,recovered[name])
+        if spec.get('inference_engine_guardrails') is True and spec.get('profile_enabled') is True:
+            self._confirm_profile(data,spec,job,done,assignment_hash)
 
     def settle(self, stage, *, lock=None):
         data=self.lock() if lock is None else lock
@@ -516,6 +643,22 @@ class Pilot:
             require(digest(target)==data['execution_target_sha256'], 'mounted SSH target changed')
         done=self.transport().status(stage)
         if done.get('state') in ('pending','await_native_settlement'):return done
+        if (not done.get('state') and (done.get('native_status')!='completed' or done.get('outcome')!='succeeded')
+                and spec.get('inference_engine_guardrails') is True and remote
+                and spec['kind'] in MEASUREMENT_KINDS and 'technical_repair' not in spec):
+            from remote_experiment import RemoteFormalFailure, RemotePending
+
+            require((done.get('run'),done.get('stage'))==(spec['run'],stage) and done.get('task') and done.get('dispatch'),
+                    'native failure completion missing bound identity')
+            require(not (self.control/'rejected'/stage/'decision.json').exists(), 'stage already rejected')
+            try:
+                self._fetch_remote(data,spec,job,done,'full')
+            except RemotePending:
+                return {'state':'pending','task':done['task'],'dispatch':done['dispatch']}
+            except RemoteFormalFailure as exc:
+                self.reject(spec,job,done,exc)
+                raise
+            raise RuntimeError('Native worker failed despite a complete remote result; retry settlement for this stage')
         require(not done.get('state') and done.get('native_status')=='completed' and done.get('outcome')=='succeeded','native task not successfully settled: '+str(done))
         require((done['run'],done['stage'])==(spec['run'],stage),'native completion belongs to different Run/stage')
         done={**done,'completed':True,'message_id':done['mail_id']}
@@ -560,6 +703,7 @@ class Pilot:
                 measured=json.loads(b)
                 require(isinstance(measured,dict) and measured.get('identity')==expected,'raw data identity differs from original measurement')
                 require(measured.get('mode')=='full' and measured.get('status')=='complete','raw data is not a complete full measurement')
+                check_unprofiled(spec, measured)
             result=admission.freeze(self.store,spec,job/'out',done,stage_validator=development.validate)
         except (ValueError,OSError,KeyError,TypeError) as exc:
             if not (self.store/'stages'/stage).exists():

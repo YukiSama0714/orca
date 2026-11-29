@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 
 from admission import require, safe_file
 from materials import digest
@@ -94,3 +95,87 @@ def compare(pilot, baseline, replication, *, observations=None):
                 " | ".join(str(v) if v is not None else "missing" for v in fields)
             )
     return ("\n".join(lines) + "\n").encode()
+
+
+def _clean(value):
+    value = re.sub(r"[\r\n\t]+", " ", str(value))
+    value = re.sub(r"[\x00-\x1f\x7f]", "", value)
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
+def environment_note(left_receipt, right_receipt, left_label="baseline", right_label="replication",
+                     *, compare_candidate_base=False):
+    left_remote = left_receipt.get("remote_execution")
+    right_remote = right_receipt.get("remote_execution")
+    if not left_remote and not right_remote:
+        return [], []
+
+    def field(obj, name):
+        value = obj.get(name)
+        return value if isinstance(value, dict) else {}
+
+    left_env, right_env = (field(r or {}, "environment") for r in (left_remote, right_remote))
+    lines = ["", "## Execution environment", "",
+             f"| Observation | {_clean(left_label)} | {_clean(right_label)} |", "| --- | --- | --- |"]
+    drift = []
+    unavailable = "unavailable"
+
+    def row(label, left, right, check=None):
+        if check and left != unavailable and right != unavailable and left != right:
+            drift.append(check)
+        lines.append(f"| {_clean(label)} | {_clean(left)} | {_clean(right)} |")
+
+    def fields(name):
+        return field(left_env, name), field(right_env, name)
+
+    def visibility(obj):
+        if obj.get("status") == "unset":
+            return "unset"
+        if obj.get("status") == "set" and isinstance(obj.get("value"), str):
+            return f'set({json.dumps(obj["value"], ensure_ascii=False)})'
+        return unavailable
+
+    def inventory(obj):
+        if obj.get("status") == "ok" and isinstance(obj.get("gpus"), list):
+            return json.dumps(obj["gpus"], sort_keys=True, ensure_ascii=False)
+        return unavailable
+
+    row("CUDA_VISIBLE_DEVICES", *(visibility(obj) for obj in fields("cuda_visible_devices")), "cuda_visible_devices")
+    row("Host GPUs", *(inventory(obj) for obj in fields("host_gpus")), "host_gpus")
+    left_pkgs, right_pkgs = (field(obj, "items") if obj.get("status") == "ok" else {} for obj in fields("packages"))
+
+    def package_value(item):
+        if item.get("status") == "not_installed":
+            return "not_installed"
+        if item.get("status") == "installed" and isinstance(item.get("version"), str):
+            return f'installed ({item["version"]})'
+        return unavailable
+
+    if not (left_pkgs or right_pkgs):
+        row("Python packages", unavailable, unavailable)
+    for name in sorted(left_pkgs.keys() | right_pkgs.keys()):
+        row(name, package_value(field(left_pkgs, name)), package_value(field(right_pkgs, name)), "packages." + name)
+
+    left, right = fields("source")
+    head, other_head = (obj.get("head", unavailable) if obj.get("kind") == "checkout" else unavailable
+                        for obj in (left, right))
+    if compare_candidate_base:
+        base = right.get("candidate_base", unavailable) if right.get("kind") == "candidate" else unavailable
+        tree = right.get("candidate_tree", unavailable) if right.get("kind") == "candidate" else unavailable
+        row("Baseline source HEAD / candidate base", head, base, "source_base_provenance")
+        row("Reviewed tree", "—", tree)
+        dirty = left.get("dirty") if left.get("kind") == "checkout" else None
+        row("Baseline source dirty", unavailable if dirty is None else dirty, "—")
+        if dirty is True:
+            drift.append("baseline_source_dirty")
+    else:
+        row("Source HEAD", head, other_head, "source_head")
+        row("Tracked source dirty", *(obj.get("dirty", unavailable) if obj.get("kind") == "checkout"
+                                      else unavailable for obj in (left, right)), "source_dirty")
+    if drift:
+        lines.extend(["", environment_drift(drift)])
+    return lines, drift
+
+
+def environment_drift(fields):
+    return "Observed environment differences: " + ", ".join(_clean(field) for field in fields) + "." if fields else ""

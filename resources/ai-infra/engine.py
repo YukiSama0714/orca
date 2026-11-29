@@ -17,6 +17,7 @@ from pilot import Pilot, encoded, load, now, require
 from native_driver import activity_ms
 from materials import digest, immutable, install_inputs, physical_subdir
 from admission import safe_file
+from comparison import environment_drift, environment_note
 from development import git, commit, checkout
 from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_bytes, record_entry
 from stage_catalog import (
@@ -25,7 +26,7 @@ from stage_catalog import (
 )
 from stage_context import chat_visibility, isolated_chat, stage_context
 from task_inputs import (
-    blind_slots, facts_for, latest, latest_optional, package, prepare_task,
+    blind_slots, candidate_environment_note, facts_for, latest, latest_optional, package, prepare_task,
     sealed_file, sealed_receipt, stage_by_id,
 )
 from workspace_lessons import can_distill_lessons, needs_lesson_review, record_lessons
@@ -436,13 +437,18 @@ def clean_delivery(root, state, lock, review, verified):
             and review_hand["candidate_sha"] == candidate, "candidate changed between reviews")
     criteria = verified_hand["criterion_results"]
     summary = f"Code review approved candidate {candidate[:12]} with no findings. All acceptance criteria met."
+    env_lines = []
+    if has_capability(lock, "inference_engine_guardrails"):
+        env_lines, drift = candidate_environment_note(root, state, verified)
+        if drift:
+            summary += " " + environment_drift(drift)
     lines = ["# Candidate delivery", "", f"Candidate commit: `{candidate}`", "", summary, ""]
     for result in criteria:
         lines.extend([
             f'- **{result["id"]}** ({result["status"]}): {result["observation"]}',
             f'  Evidence ID: `{result["evidence_id"]}`',
         ])
-    content = ("\n".join(lines) + "\n").encode()
+    content = ("\n".join(lines + env_lines) + "\n").encode()
     immutable(root / "comparisons" / (verified["id"] + "-delivery.md"), content)
     if has_capability(lock, "experiment_ledger"):
         record_entry(state, dict(ts=now(), stage=verified["id"], kind="clean_delivery", commit=candidate[:12],
@@ -646,6 +652,12 @@ def finish_phase(root, state, rows, *, lock=None):
                 summary = compare(pilot, baseline, row, observations=observations)
                 if ledger_enabled:
                     comparison_summary = summarize_comparison(pilot, baseline, row, observations=observations)
+            if has_capability(lock, "inference_engine_guardrails"):
+                env_lines, drift = environment_note(sealed_receipt(root, baseline), sealed_receipt(root, row))
+                if env_lines:
+                    summary += ("\n".join(env_lines) + "\n").encode()
+                if drift and ledger_enabled:
+                    comparison_summary += " " + environment_drift(drift)
             immutable(root / "comparisons" / (row["id"] + ".md"), summary)
             row["summarySha"] = digest(summary)
             if "baseline-comparison.md" not in row["artifacts"]:
@@ -698,6 +710,10 @@ def finish_phase(root, state, rows, *, lock=None):
         verified = stage_by_id(state, row["parents"]["verification"])
         hand = load(package(root, verified) / "files/handoff.json")
         open_g3(root, state, lock, review, hand["verdict"])
+        if has_capability(lock, "inference_engine_guardrails"):
+            _, drift = candidate_environment_note(root, state, verified)
+            if drift:
+                state["gate"]["summary"] = environment_drift(drift)
     elif kind == "meta_review":
         hand = json.loads(sealed_file(root, row, sealed_receipt(root, row), "handoff.json"))
         record_lessons(root, state, hand)
@@ -922,7 +938,7 @@ def active_stages(state):
             and (state["phase"] != "meta_review" or row["role"] == "meta_review")]
 
 
-def stage_ledger_entry(root, state, row, canonical, ts):
+def stage_ledger_entry(root, state, row, canonical, ts, *, lock):
     kind = LEDGER_STAGES[row["role"]]
     hand = json.loads(sealed_file(root, row, canonical, "handoff.json"))
     evidence = "report.md"
@@ -933,6 +949,11 @@ def stage_ledger_entry(root, state, row, canonical, ts):
         parent = stage_by_id(state, row["parents"]["candidate"])
         candidate = json.loads(sealed_file(root, parent, sealed_receipt(root, parent), "handoff.json"))["candidate_sha"]
         verdict, summary = "assessed", "candidate assessment sealed"
+        if has_capability(lock, "inference_engine_guardrails"):
+            verified = stage_by_id(state, row["parents"]["verification"])
+            _, drift = candidate_environment_note(root, state, verified)
+            if drift:
+                summary += ". " + environment_drift(drift)
     else:
         candidate = hand["candidate_sha"]
         if kind == "candidate":
@@ -1029,7 +1050,7 @@ def advance(root, state, recover):
         canonical = sealed_receipt(root, {**row, "sha256": receipt["sha256"]})
         ledger = None
         if row["role"] in LEDGER_STAGES and has_capability(lock, "experiment_ledger"):
-            entry = stage_ledger_entry(root, state, row, canonical, now())
+            entry = stage_ledger_entry(root, state, row, canonical, now(), lock=lock)
             ledger = prepare_entry(state, entry, extra_identities=(canonical["done"]["session"],))
         row.pop("wait", None)
         row.update(
