@@ -35,6 +35,52 @@ export function AiInfraDecisionHistory({ decisions }: Pick<AiInfraRun, 'decision
                 <p className="whitespace-pre-wrap break-words">{item.criteria}</p>
               </div>
             )}
+            {item.structuredGate && (
+              <div className="space-y-0.5">
+                <p className="text-xs text-muted-foreground">
+                  {t('aiInfra.structuredGate.summaryLabel', 'Structured gate')}
+                </p>
+                <p className="break-words font-mono text-xs">
+                  {t(
+                    'aiInfra.structuredGate.summaryLine',
+                    '{{direction}} {{metricKey}} ({{unit}}) · ≥{{minImprovementPct}}% · {{rule}}{{qualityFloor}}',
+                    {
+                      direction: item.structuredGate.direction,
+                      metricKey: item.structuredGate.metricKey,
+                      unit: item.structuredGate.unit,
+                      minImprovementPct: item.structuredGate.minImprovementPct,
+                      rule:
+                        item.structuredGate.decisionRule === 'paired_ci'
+                          ? t(
+                              'aiInfra.structuredGate.pairedRuleSummary',
+                              'paired_ci (n≥{{minPairs}})',
+                              { minPairs: item.structuredGate.minPairs }
+                            )
+                          : item.structuredGate.minPairs
+                            ? t(
+                                'aiInfra.structuredGate.pointRuleWithPairsSummary',
+                                'point (n≥{{minPairs}})',
+                                { minPairs: item.structuredGate.minPairs }
+                              )
+                            : t('aiInfra.structuredGate.pointRuleSummary', 'point'),
+                      qualityFloor: item.structuredGate.qualityFloor
+                        ? t(
+                            'aiInfra.structuredGate.qualityFloorSummary',
+                            ' · {{metricKey}}≥{{minValue}}{{unit}}',
+                            {
+                              metricKey: item.structuredGate.qualityFloor.metricKey,
+                              minValue: item.structuredGate.qualityFloor.minValue,
+                              unit: item.structuredGate.qualityFloor.unit
+                                ? ` ${item.structuredGate.qualityFloor.unit}`
+                                : ''
+                            }
+                          )
+                        : ''
+                    }
+                  )}
+                </p>
+              </div>
+            )}
             {item.commit && (
               <p className="break-all text-xs">
                 {t('aiInfra.frozenCommit', 'Base commit')} <code>{item.commit}</code>

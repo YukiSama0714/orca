@@ -2,7 +2,7 @@ import { workflowLabel } from './ai-infra-label'
 import { getAiInfraDesktop } from '@/components/ai-infra/ai-infra-desktop'
 import { useEffect, useRef, useState } from 'react'
 import { Trans } from 'react-i18next'
-import { FileText, GitCompare, Pause, Play } from 'lucide-react'
+import { AlertTriangle, FileText, GitCompare, Pause, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useTranslate } from '@/i18n/use-translate'
@@ -111,7 +111,13 @@ export function AiInfraRunDetail({
     <div className="space-y-5">
       <header className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={run.status === 'paused' ? 'warning' : 'secondary'}>
+          <Badge
+            variant={
+              run.status === 'paused' || run.status === 'recovery_required'
+                ? 'warning'
+                : 'secondary'
+            }
+          >
             {workflowLabel(t, run.status)}
           </Badge>
           <span className="text-xs text-muted-foreground">{workflowLabel(t, run.phase)}</span>
@@ -239,6 +245,38 @@ export function AiInfraRunDetail({
           </p>
         )}
       </header>
+      {run.status === 'recovery_required' && (
+        <section
+          role="alert"
+          aria-label={t('aiInfra.recovery.title', 'Recovery required')}
+          className="space-y-3 rounded-lg border border-status-warning-border bg-status-warning-background p-4 text-foreground"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle
+              className="mt-0.5 size-4 shrink-0 text-status-warning-text"
+              aria-hidden
+            />
+            <div className="min-w-0 space-y-1">
+              <h3 className="text-sm font-semibold">
+                {t('aiInfra.recovery.title', 'Recovery required')}
+              </h3>
+              <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+                {run.recoveryReason ??
+                  t(
+                    'aiInfra.recovery.defaultReason',
+                    'This run was active during a previous session and was not relaunched automatically. Inspect its stages before resuming.'
+                  )}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="default" size="sm" type="button" disabled={busy} onClick={onResume}>
+              <Play />
+              {t('aiInfra.recovery.resume', 'Recover and resume')}
+            </Button>
+          </div>
+        </section>
+      )}
       {!staleSource && <AiInfraRunProgress run={run} />}
       {run.error && (
         <p role="alert" className="whitespace-pre-wrap break-words text-sm text-destructive">

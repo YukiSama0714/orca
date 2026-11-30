@@ -180,6 +180,7 @@
       "sealed": "已封存",
       "rejected": "已退回",
       "awaiting_decision": "等待你决定",
+      "recovery_required": "需要恢复",
       "blocked": "遇到阻塞",
       "completed": "已完成",
       "archived": "已归档",
@@ -263,6 +264,45 @@
         "unsupportedPlatform": "严格隔离要求在 POSIX 平台上协调运行。",
         "validationFailed": "本地验证器未能完成检查。"
       }
+    },
+    "structuredGate": {
+      "toggle": "添加结构化数值门禁（可选）",
+      "hint": "在文字验收标准之外，冻结目标指标、提升阈值、判定规则及可选质量底线。",
+      "metricKey": "主指标键",
+      "unit": "单位",
+      "direction": "优化方向",
+      "minimize": "越小越好（最小化）",
+      "maximize": "越大越好（最大化）",
+      "minImprovementPct": "最小提升幅度 (%)",
+      "improvementError": "请输入大于 0 的有限数值。",
+      "decisionRule": "判定规则",
+      "pairedCi": "配对 95% 置信区间 (AB/BA)",
+      "point": "点估计",
+      "minPairs": "最小配对数",
+      "minPairsOptional": "最小配对数（可选）",
+      "pairedMinPairsError": "配对 95% 置信区间要求至少 6 组整数配对。",
+      "pointMinPairsError": "请输入正整数。",
+      "pairedMinPairsHint": "默认至少 6 组配对，用于双侧 95% 顺序统计量置信区间。",
+      "qualityFloorTitle": "质量底线（可选）",
+      "qualityMetric": "质量指标",
+      "qualityMinValue": "最低值",
+      "qualityUnit": "单位（可选）",
+      "qualityFloorError": "请同时填写质量指标键和有限最低值。",
+      "summaryLabel": "结构化门禁",
+      "metricKeyPlaceholder": "p99_latency_ms",
+      "unitPlaceholder": "ms",
+      "qualityMetricPlaceholder": "exact_match",
+      "qualityUnitPlaceholder": "ratio",
+      "summaryLine": "{{direction}} {{metricKey}} ({{unit}}) · ≥{{minImprovementPct}}% · {{rule}}{{qualityFloor}}",
+      "pairedRuleSummary": "paired_ci (n≥{{minPairs}})",
+      "pointRuleWithPairsSummary": "point (n≥{{minPairs}})",
+      "pointRuleSummary": "point",
+      "qualityFloorSummary": " · {{metricKey}}≥{{minValue}}{{unit}}"
+    },
+    "recovery": {
+      "title": "需要恢复",
+      "defaultReason": "此运行在上一次会话结束时仍处于活动状态，重启后未自动重新拉起。请先检查阶段状态再恢复。",
+      "resume": "恢复并继续"
     }
   },
   "agentLaunch": {

@@ -27,13 +27,7 @@ import {
 } from './workflow-coordinator'
 import { engine, isMissing, runSegments } from './workflow-engine'
 import { workflowProfileDirectory } from './workflow-process'
-import {
-  reportFailures,
-  staleView,
-  statusReply,
-  terminalAdmissionView,
-  trySaveView
-} from './workflow-run-view'
+import { staleView, statusReply, terminalAdmissionView, trySaveView } from './workflow-run-view'
 
 type PublishedDirectory = Awaited<ReturnType<typeof publishContainedDirectoryWithFile>>
 type Retirement = Awaited<ReturnType<typeof retireCoordinatorTerminal>>
@@ -242,7 +236,6 @@ export async function executeFork(
   } satisfies ForkCreationRecord
   await writeForkRecord(saved, published?.profileCanonical)
   const run = staleView(saved)
-  reportFailures.delete(id)
   await trySaveView(id, run)
   const coordinator = runtime ?? mainProcessState.core.runtime
   const retirement = coordinator

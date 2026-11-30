@@ -38,7 +38,10 @@ export const SQLITE_MODULES = [
   'src/main/runtime/orchestration/db',
   'src/main/runtime/orchestration/db/orchestration-db',
   'src/main/runtime/agent-session/installation/structured-agent-session-runtime',
-  'src/main/runtime/agent-session/records/agent-session-record-store-slot'
+  'src/main/runtime/agent-session/records/agent-session-record-store-slot',
+  'src/main/ai-infra/run-store-database',
+  'src/main/ai-infra/run-store-reader',
+  'src/main/ai-infra/evaluation-orchestrator'
 ]
 const SQLITE_MODULE_PATHS = new Set(SQLITE_MODULES.map((module) => resolve(root, module)))
 // A cheap superset of the parse below; a bare 'db' would match nearly every file.

@@ -1,22 +1,46 @@
+import { join } from 'node:path'
 import { z } from 'zod'
 import { aiInfraRun, type AiInfraRun } from '../../shared/ai-infra/workflow'
+import { errorMessage } from '../../shared/errors/error-message'
 import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
-import {
-  readContainedPrivateFile,
-  WORKFLOW_VIEW_MAX_BYTES,
-  writeContainedPrivateFile
-} from './profile-file-store'
+import { FileTooLargeError } from '../filesystem/local-file-io/local-regular-file-read'
+import { AtomicSnapshotWriter } from '../persistence/atomic-snapshot-writer'
+import { requireUnchanged, verifyContainedDirectory } from './contained-profile-directory'
+import { attachPersistedOfflineAssessment } from './workflow-evaluation-sync'
+import { readContainedPrivateFile, WORKFLOW_VIEW_MAX_BYTES } from './profile-file-store'
 import type { ForkCreationRecord, WorkflowAdmission } from './workflow-admission-record'
 import { engine, runSegments } from './workflow-engine'
 
 const staleViews = new Set<string>()
 const savedInThisProcess = new Set<string>()
-export const reportFailures = new Map<string, string>()
+const viewWriters = new Map<string, AtomicSnapshotWriter>()
+
+export const RESTART_RECOVERY_REASON =
+  'Workflow was active when Orca restarted and was not relaunched automatically. Recover or resume it explicitly.'
 
 export const statusReply = lazyZodSchema(() =>
   z.union([aiInfraRun, z.strictObject({ uninitialized: z.literal(true) })])
 )
 const rollbackReply = lazyZodSchema(() => z.strictObject({ needsRollback: z.literal(true) }))
+
+function viewWriterFor(viewPath: string): AtomicSnapshotWriter {
+  let writer = viewWriters.get(viewPath)
+  if (!writer) {
+    writer = new AtomicSnapshotWriter(() => viewPath, {
+      fileMode: 0o600,
+      directoryMode: 0o700
+    })
+    viewWriters.set(viewPath, writer)
+  }
+  return writer
+}
+
+export function closeWorkflowViewWriters() {
+  for (const writer of viewWriters.values()) {
+    writer.close()
+  }
+  viewWriters.clear()
+}
 
 export function assertRunIdentity(id: string, admission: WorkflowAdmission, run: AiInfraRun) {
   const workspaceId = admission.kind === 'missing' ? undefined : admission.record.workspaceId
@@ -28,12 +52,15 @@ export function assertRunIdentity(id: string, admission: WorkflowAdmission, run:
 
 export async function trySaveView(id: string, run: AiInfraRun) {
   try {
-    await writeContainedPrivateFile(
-      runSegments(id),
-      'view.json',
-      Buffer.from(JSON.stringify(run)),
-      WORKFLOW_VIEW_MAX_BYTES
-    )
+    const serialized = JSON.stringify(run)
+    if (Buffer.byteLength(serialized, 'utf8') > WORKFLOW_VIEW_MAX_BYTES) {
+      throw new FileTooLargeError('AI Infra file exceeds its size limit.')
+    }
+    const dir = await verifyContainedDirectory(runSegments(id), true, {})
+    const viewPath = join(dir.path, 'view.json')
+    await requireUnchanged(dir.stamps)
+    await viewWriterFor(viewPath).write(() => serialized)
+    await requireUnchanged(dir.stamps)
     staleViews.delete(id)
     savedInThisProcess.add(id)
   } catch (error) {
@@ -58,6 +85,32 @@ export function initializingView(
     location,
     stages: []
   }
+}
+
+export function markRecoveryRequired(run: AiInfraRun, reason: string): AiInfraRun {
+  return {
+    ...run,
+    status: 'recovery_required',
+    recoveryRequired: true,
+    recoveryReason: reason,
+    updatedAt: new Date().toISOString()
+  }
+}
+
+export async function persistBlockedRecovery(
+  id: string,
+  base: AiInfraRun,
+  message: string
+): Promise<AiInfraRun> {
+  const halted: AiInfraRun = {
+    ...base,
+    status: 'blocked',
+    error: message,
+    recoveryRequired: true,
+    recoveryReason: message
+  }
+  await trySaveView(id, halted)
+  return halted
 }
 
 export function staleView(
@@ -92,7 +145,20 @@ async function readStatus(id: string) {
   )
 }
 
-export async function recoverView(id: string, admission: WorkflowAdmission): Promise<AiInfraRun> {
+export async function readCachedView(id: string): Promise<AiInfraRun | undefined> {
+  const cached = await readContainedPrivateFile(
+    runSegments(id),
+    'view.json',
+    WORKFLOW_VIEW_MAX_BYTES
+  )
+  return cached.kind === 'ready' ? parseCachedView(cached.bytes) : undefined
+}
+
+export async function recoverView(
+  id: string,
+  admission: WorkflowAdmission,
+  options: { save?: boolean } = {}
+): Promise<AiInfraRun> {
   const terminal = terminalAdmissionView(admission)
   if (terminal) {
     return terminal
@@ -113,11 +179,44 @@ export async function recoverView(id: string, admission: WorkflowAdmission): Pro
     run = reply
   }
   assertRunIdentity(id, admission, run)
-  if (!('uninitialized' in reply)) {
-    reportFailures.delete(id)
+  const hydrated = await attachPersistedOfflineAssessment(id, run)
+  if (options.save !== false) {
+    await trySaveView(id, hydrated)
   }
-  await trySaveView(id, run)
-  return run
+  return hydrated
+}
+
+// Startup recovery never schedules background execution; active runs halt in recovery_required.
+export async function recoverStartupView(id: string, admission: WorkflowAdmission): Promise<void> {
+  const terminal = terminalAdmissionView(admission)
+  if (terminal) {
+    return
+  }
+  const existing = await readCachedView(id)
+  try {
+    const recovered = await recoverView(id, admission, { save: false })
+    const preservedReason =
+      existing &&
+      (existing.status === 'recovery_required' || existing.recoveryRequired) &&
+      existing.recoveryReason
+        ? existing.recoveryReason
+        : undefined
+    const next =
+      recovered.status === 'running' || recovered.status === 'recovery_required'
+        ? markRecoveryRequired(
+            recovered,
+            preservedReason ?? recovered.recoveryReason ?? RESTART_RECOVERY_REASON
+          )
+        : recovered
+    await trySaveView(id, next)
+  } catch (error) {
+    if (existing) {
+      assertRunIdentity(id, admission, existing)
+      await trySaveView(id, markRecoveryRequired(existing, errorMessage(error)))
+    } else {
+      console.warn('[AI Infra] Could not inspect run during startup recovery', id, error)
+    }
+  }
 }
 
 export async function currentView(id: string, admission: WorkflowAdmission) {
@@ -126,15 +225,12 @@ export async function currentView(id: string, admission: WorkflowAdmission) {
     return terminal
   }
   if (!staleViews.has(id)) {
-    const cached = await readContainedPrivateFile(
-      runSegments(id),
-      'view.json',
-      WORKFLOW_VIEW_MAX_BYTES
-    )
-    if (cached.kind === 'ready') {
-      const run = parseCachedView(cached.bytes)
+    const run = await readCachedView(id)
+    if (run) {
+      if (run.status === 'recovery_required' || run.recoveryRequired) {
+        return assertRunIdentity(id, admission, run)
+      }
       if (
-        run &&
         run.phase !== 'initialize' &&
         (run.canForkBaseline !== undefined || savedInThisProcess.has(id))
       ) {
@@ -154,7 +250,5 @@ function parseCachedView(bytes: Buffer) {
 }
 
 export async function reportedView(id: string, admission: WorkflowAdmission): Promise<AiInfraRun> {
-  const run = await currentView(id, admission)
-  const error = reportFailures.get(id)
-  return error && !run.errorCode ? { ...run, status: 'blocked', error } : run
+  return currentView(id, admission)
 }

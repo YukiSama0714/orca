@@ -180,6 +180,7 @@
       "sealed": "Sealed",
       "rejected": "Returned",
       "awaiting_decision": "Awaiting your decision",
+      "recovery_required": "Recovery required",
       "blocked": "Blocked",
       "completed": "Completed",
       "archived": "Archived",
@@ -263,6 +264,45 @@
         "unsupportedPlatform": "Strict isolation requires a POSIX coordinator.",
         "validationFailed": "The local validator did not complete the check."
       }
+    },
+    "structuredGate": {
+      "toggle": "Add structured numeric gate (optional)",
+      "hint": "Freeze a target metric, improvement threshold, decision rule and optional quality floor alongside the prose criteria.",
+      "metricKey": "Primary metric key",
+      "unit": "Unit",
+      "direction": "Optimization direction",
+      "minimize": "Minimize (lower is better)",
+      "maximize": "Maximize (higher is better)",
+      "minImprovementPct": "Minimum improvement (%)",
+      "improvementError": "Enter a finite number greater than 0.",
+      "decisionRule": "Decision rule",
+      "pairedCi": "Paired 95% CI (AB/BA)",
+      "point": "Point estimate",
+      "minPairs": "Minimum pairs",
+      "minPairsOptional": "Minimum pairs (optional)",
+      "pairedMinPairsError": "Paired 95% CI requires an integer of at least 6 pairs.",
+      "pointMinPairsError": "Enter a positive integer.",
+      "pairedMinPairsHint": "Defaults to 6 pairs for a two-sided 95% order-statistic CI.",
+      "qualityFloorTitle": "Quality floor (optional)",
+      "qualityMetric": "Quality metric",
+      "qualityMinValue": "Minimum value",
+      "qualityUnit": "Unit (optional)",
+      "qualityFloorError": "Specify both a quality metric key and a finite minimum value.",
+      "summaryLabel": "Structured gate",
+      "metricKeyPlaceholder": "p99_latency_ms",
+      "unitPlaceholder": "ms",
+      "qualityMetricPlaceholder": "exact_match",
+      "qualityUnitPlaceholder": "ratio",
+      "summaryLine": "{{direction}} {{metricKey}} ({{unit}}) · ≥{{minImprovementPct}}% · {{rule}}{{qualityFloor}}",
+      "pairedRuleSummary": "paired_ci (n≥{{minPairs}})",
+      "pointRuleWithPairsSummary": "point (n≥{{minPairs}})",
+      "pointRuleSummary": "point",
+      "qualityFloorSummary": " · {{metricKey}}≥{{minValue}}{{unit}}"
+    },
+    "recovery": {
+      "title": "Recovery required",
+      "defaultReason": "This run was active during a previous session and was not relaunched automatically. Inspect its stages before resuming.",
+      "resume": "Recover and resume"
     }
   },
   "agentLaunch": {
