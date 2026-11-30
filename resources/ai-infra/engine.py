@@ -28,7 +28,7 @@ from experiment_ledger import commit_prepared_entry, prepare_entry, read_ledger_
 from stage_catalog import (
     ALLOWED_DIRECT_IMPORTED_PARENTS, BUSINESS_REVIEWS, FOLLOW_PREDECESSORS, MEASUREMENT_KINDS, META_REVIEW_PARENTS,
     MODELS, OPUS_PROVIDERS, ROLES, SWARM_DESIGN_CAPABILITY, SWARM_DESIGN_STAGES, design_swarm_enabled,
-    has_capability, model_route,
+    has_capability, model_effort, model_route,
 )
 from stage_context import chat_visibility, isolated_chat, stage_context
 from task_inputs import (
@@ -51,10 +51,13 @@ def _max_stage_seq(stages):
 
 def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
     seq = max(len(state["stages"]), _max_stage_seq(state["stages"])) + 1
-    provider, model = model_route(state, route or ROLES[role][0])
+    resolved_route = route or ROLES[role][0]
+    provider, model = model_route(state, resolved_route)
+    effort = model_effort(state, resolved_route)
     if original := follow or repair:
         stage = stage_by_id(state, original)
         provider, model = stage.get("provider", provider), stage["model"]
+        effort = stage.get("effort")
     row = {
         "id": f"s{seq:03d}-{role}",
         "role": role,
@@ -64,6 +67,8 @@ def enqueue(state, role, parents=None, *, follow=None, repair=None, route=None):
         "parents": parents or {},
         "artifacts": [],
     }
+    if effort:
+        row["effort"] = effort
     if follow:
         row["follow"] = follow
     if repair:

@@ -96,7 +96,7 @@ export async function createStructuredWorkerSessionForWorktree(args: {
   worktreeId: string
   agent: TuiAgent
   dispatchId: string
-  /** `--model`/`--effort`, laid over the saved selection; a leveled Antigravity `--model` replaces it. */
+  /** `--model`/`--effort`; an explicit `--model` replaces the saved selection. */
   launchPreferences?: AgentLaunchPreferences
   effects: WorkerEffect[]
 }): Promise<Awaited<ReturnType<typeof createStructuredWorkerSession>>> {

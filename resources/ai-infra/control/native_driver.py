@@ -9,7 +9,7 @@ import subprocess
 import uuid
 
 from materials import digest, immutable
-from stage_catalog import MEASUREMENT_KINDS, MODELS, model_route
+from stage_catalog import MEASUREMENT_KINDS, MODELS, model_effort, model_route
 
 SESSION_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
@@ -120,12 +120,17 @@ class NativeDriver:
     def dispatch(self, stage, route, prompt, dependencies, follow=None):
         prior = self.file(stage, "start")
         title = "AI Infra · " + stage
+        spec_path = self.path.parent / "specs" / (stage + ".json")
+        spec = load(spec_path) if spec_path.is_file() else None
         agent, model = model_route(self.meta, route)
         previous = self.status(follow) if follow else None
         if previous is not None:
             if previous.get("native_status") != "completed":
                 raise ValueError("original Dispatch is incomplete")
             agent, model = previous.get("provider") or agent, previous["model"]
+            effort = spec.get("effort") if spec is not None else previous.get("effort")
+        else:
+            effort = spec.get("effort") if spec is not None else model_effort(self.meta, route)
         intent = self.file(stage, "intent")
         body = {
             "stage": stage,
@@ -137,6 +142,8 @@ class NativeDriver:
                 uuid.uuid5(uuid.NAMESPACE_URL, self.meta["run"] + "/" + stage)
             ),
         }
+        if effort:
+            body["effort"] = effort
         if intent.exists():
             recorded = load(intent)
             if "provider" not in recorded and agent == MODELS[route][0]:
@@ -222,8 +229,9 @@ class NativeDriver:
                     title,
                     "--keep-open",
                 ]
-                if agent in ("codex", "claude"):
-                    args += ["--effort", "medium"]
+                launch_effort = effort or ("medium" if agent in ("codex", "claude") else None)
+                if launch_effort:
+                    args += ["--effort", launch_effort]
                 if dependencies:
                     args += [
                         "--deps",
@@ -355,18 +363,26 @@ class NativeDriver:
                 or old["dispatch"] == dispatch
             ):
                 raise ValueError("follow-up did not resume the original author")
+        spec_path = self.path.parent / "specs" / (stage + ".json")
+        spec_effort = load(spec_path).get("effort") if spec_path.is_file() else None
+        if original.get("effort") and spec_effort and original["effort"] != spec_effort:
+            raise ValueError("Native launch intent effort differs from assignment")
+        expected_effort = original.get("effort") or spec_effort
         route = (observed.get("worker") or {}).get("startOptions") or {}
         launch = route.get("launch") or {}
         request = launch.get("requested") or {}
         actual = launch.get("effective") or {}
         effective = actual.get("model")
         provider = actual.get("agent")
+        effective_effort = actual.get("effort")
         if original["follow_up_of"]:
             # A resumed chat may report only part of its launch settings.
             if effective is None:
                 effective = old.get("resolvedModel", old["model"])
             if provider is None:
                 provider = old.get("provider")
+            if effective_effort is None:
+                effective_effort = old.get("effort")
         expected_provider = original.get("provider") or next(
             agent for agent, model in MODELS.values() if model == original["model"]
         )
@@ -379,6 +395,10 @@ class NativeDriver:
                 raise ValueError("Native launch does not identify the requested Claude Code opus alias")
         elif (effective, provider) != (original["model"], expected_provider):
             raise ValueError(f"Unexpected native launch provider/model: {provider}/{effective}")
+        if expected_effort and effective_effort != expected_effort:
+            raise ValueError(
+                f"Unexpected native launch effort: {effective_effort} (expected {expected_effort})"
+            )
         row = dict(
             run=self.meta["run"],
             stage=stage,
@@ -388,6 +408,7 @@ class NativeDriver:
             native_status=job["status"],
             model=original["model"],
             provider=provider,
+            **({"effort": effective_effort} if expected_effort else {}),
             **({"resolvedModel": effective} if alias and effective and effective != "opus" else {}),
             follow_up_of=d.get("followUpOf"),
             mail_id=m["id"],

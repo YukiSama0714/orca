@@ -350,3 +350,47 @@ it('deduplicates shared models for non-Opus design providers without requiring C
     { agent: 'codex', model: 'gpt-6.2-sol', roleIds: ['sol'], status: 'ready' }
   ])
 })
+
+it('requires xhigh effort for antigravity_swarm when listed Antigravity models expose efforts', async () => {
+  fixture.chatSettings.nativeChatProviders.claude = false
+  let efforts = [
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Medium' },
+    { value: 'high', label: 'High' }
+  ]
+  fixture.catalogRead.mockImplementation(async ({ agent }) =>
+    agent === 'antigravity'
+      ? {
+          origin: 'probe',
+          fetchedAt: 1,
+          models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', isDefault: false, efforts }]
+        }
+      : listing(agent)
+  )
+
+  const missing = await inspectLocalCoordinator(
+    { ...request, opusProvider: 'antigravity_swarm' },
+    'preflight'
+  )
+  expect(missing.preflight.ready).toBe(false)
+  expect(missing.preflight.checks[0]).toEqual({
+    agent: 'antigravity',
+    model: 'gemini-4-neon',
+    roleIds: ['gemini', 'opus'],
+    status: 'missing_model'
+  })
+  await expect(prepareLocalCoordinator('workspace', 'antigravity_swarm')).rejects.toThrow(
+    'antigravity / gemini-4-neon (xhigh)'
+  )
+  await expect(
+    inspectLocalCoordinator({ ...request, opusProvider: 'antigravity_gemini' }, 'preflight')
+  ).resolves.toMatchObject({ preflight: { ready: true } })
+
+  efforts = [...efforts, { value: 'xhigh', label: 'Extra high' }]
+  const ready = await inspectLocalCoordinator(
+    { ...request, opusProvider: 'antigravity_swarm', relist: true },
+    'prepare'
+  )
+  expect(ready.preflight.ready).toBe(true)
+  expect(ready.prepared?.opusModel).toBe('gemini-4-neon')
+})

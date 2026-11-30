@@ -1,7 +1,4 @@
-import { readFile } from 'node:fs/promises'
-import { z } from 'zod'
 import { finishedListingIds } from '../../shared/agent-session/options/model-catalog/structured-agent-session-listing-verified-ids'
-import { listedModelDescribing } from '../../shared/agent-session/options/model-catalog/structured-agent-session-listed-model'
 import type {
   AiInfraPreflight,
   AiInfraPreflightCheck,
@@ -9,7 +6,6 @@ import type {
   AiInfraPreflightStrictPair
 } from '../../shared/ai-infra/workflow'
 import { withTimeout } from '../../shared/concurrency/promise-timeout-fallback'
-import { lazyZodSchema } from '../../shared/schema/lazy-zod-schema'
 import {
   decideWorkerStartMode,
   readWorkerStartModeSettings,
@@ -17,37 +13,14 @@ import {
 } from '../runtime/rpc/methods/orchestration/structured-workers/orchestration-worker-start-mode'
 import { mainProcessState } from '../startup/main-process-state'
 import { AGENT_MODEL_CATALOG_PICKER_WAIT_MS } from '../native-chat/agent-model-catalog/agent-model-catalog-listing-waiters'
-import { workflowResourcePath } from './workflow-process'
 import { inspectStrictPairConfig } from './strict-pair-config'
-
-const modelRoutes = lazyZodSchema(() => {
-  const model = z.string().min(1)
-  const provider = z.enum(['antigravity', 'claude', 'codex'])
-  const route = z.strictObject({
-    provider,
-    model,
-    roles: z.string().min(1)
-  })
-  const opusProviderRoute = z.strictObject({
-    provider,
-    model,
-    swarm: z.boolean().optional()
-  })
-  return z.strictObject({
-    gemini: route,
-    opus: route.extend({
-      providerRoutes: z.strictObject({
-        claude: opusProviderRoute,
-        antigravity: opusProviderRoute,
-        antigravity_swarm: opusProviderRoute,
-        antigravity_gemini: opusProviderRoute,
-        codex: opusProviderRoute
-      })
-    }),
-    sol: route,
-    astra: route
-  })
-})
+import {
+  listedModelsSatisfyRoute,
+  loadWorkflowModelRoutes,
+  type WorkflowModelRoute,
+  type WorkflowOpusProvider,
+  type WorkflowRouteAgent
+} from './workflow-model-routes'
 
 const PREFLIGHT_TOTAL_BUDGET_MS = 3500
 const PREFLIGHT_PHASE_BUDGET_MS = 2500
@@ -65,10 +38,6 @@ export type PreparedLocalCoordinator = {
   workspace: string
   opusModel: string
 }
-type RoleId = AiInfraPreflightCheck['roleIds'][number]
-type Route = { model: string; roles: string[]; roleIds: RoleId[] }
-type Agent = AiInfraPreflightCheck['agent']
-type OpusProvider = NonNullable<AiInfraPreflightRequest['opusProvider']>
 type Settings = ReturnType<typeof readWorkerStartModeSettings>
 type Observation = Pick<AiInfraPreflight, 'checks' | 'runtimeErrorCode'> & {
   prepared?: PreparedLocalCoordinator
@@ -77,7 +46,7 @@ type Observation = Pick<AiInfraPreflight, 'checks' | 'runtimeErrorCode'> & {
 let latestGeneration = 0
 const inFlight = new Map<string, { generation: number; result: Promise<Observation> }>()
 
-function launchSettings(runtime: Runtime | null, opusProvider: OpusProvider): Settings {
+function launchSettings(runtime: Runtime | null, opusProvider: WorkflowOpusProvider): Settings {
   const settings = runtime ? readWorkerStartModeSettings(runtime) : null
   return {
     agentDefaultSurface: settings?.agentDefaultSurface,
@@ -90,29 +59,8 @@ function launchSettings(runtime: Runtime | null, opusProvider: OpusProvider): Se
 }
 
 async function coordinatorSetup(input: AiInfraPreflightRequest, runtime: Runtime | null) {
-  const { gemini, opus, astra, sol } = modelRoutes.parse(
-    JSON.parse(await readFile(workflowResourcePath('model-routes.json'), 'utf8'))
-  )
   const opusProvider = input.opusProvider ?? 'claude'
-  const opusRoute = opus.providerRoutes[opusProvider]
-  const opusModel = opusRoute.model
-  const routes = new Map<Agent, Route[]>()
-  for (const { provider, model, roles, roleId } of [
-    { ...gemini, roleId: 'gemini' },
-    { ...astra, roleId: 'astra' },
-    { ...sol, roleId: 'sol' },
-    { ...opus, provider: opusRoute.provider, model: opusModel, roleId: 'opus' }
-  ] satisfies { provider: Agent; model: string; roles: string; roleId: RoleId }[]) {
-    const entries = routes.get(provider) ?? []
-    const existing = entries.find((entry) => entry.model === model)
-    if (existing) {
-      existing.roles.push(roles)
-      existing.roleIds.push(roleId)
-    } else {
-      entries.push({ model, roles: [roles], roleIds: [roleId] })
-    }
-    routes.set(provider, entries)
-  }
+  const { opusModel, routes } = await loadWorkflowModelRoutes(opusProvider)
   if (!runtime) {
     return { error: 'runtime_unavailable' } as const
   }
@@ -155,8 +103,8 @@ async function checkProvider(
   catalog: Catalog,
   input: AiInfraPreflightRequest,
   settings: Settings,
-  agent: Agent,
-  models: Route[],
+  agent: WorkflowRouteAgent,
+  models: WorkflowModelRoute[],
   deadline?: number
 ) {
   const list = () =>
@@ -188,7 +136,7 @@ async function checkProvider(
           boundedProviderPhase(resolveMode(), deadline)
         ])
   const ids = listing ? finishedListingIds(listing) : undefined
-  const unavailable = (model: string): AiInfraPreflightCheck['status'] => {
+  const unavailable = (route: WorkflowModelRoute): AiInfraPreflightCheck['status'] => {
     if (listing === undefined || mode === undefined) {
       return 'listing_pending'
     }
@@ -200,17 +148,13 @@ async function checkProvider(
         ? 'listing_pending'
         : 'listing_unavailable'
     }
-    return (
-      agent === 'claude' ? ids.includes(model) : listedModelDescribing(listing.models, ids, model)
-    )
-      ? 'ready'
-      : 'missing_model'
+    return listedModelsSatisfyRoute(agent, listing.models, ids, route) ? 'ready' : 'missing_model'
   }
-  const checks: AiInfraPreflightCheck[] = models.map(({ model, roleIds }) => ({
+  const checks: AiInfraPreflightCheck[] = models.map((route) => ({
     agent,
-    model,
-    roleIds,
-    status: unavailable(model),
+    model: route.model,
+    roleIds: route.roleIds,
+    status: unavailable(route),
     ...(mode && mode.mode !== 'structured' ? { launchReason: mode.reason } : {})
   }))
   if (deadline !== undefined) {
@@ -221,7 +165,13 @@ async function checkProvider(
       ? `${agent}: enable the Chat launch surface in Settings for ${models.flatMap((m) => m.roles).join(', ')}`
       : models
           .filter((_, index) => checks[index].status !== 'ready')
-          .map(({ model, roles }) => [roles.join(', '), agent, model].join(' / '))
+          .map(({ model, roles, efforts }) =>
+            [
+              roles.join(', '),
+              agent,
+              efforts.length ? `${model} (${efforts.join(', ')})` : model
+            ].join(' / ')
+          )
           .join(', ')
   return { checks, admissionError }
 }
@@ -305,7 +255,10 @@ export async function inspectLocalCoordinator(
   return { preflight: { ready, checks, runtimeErrorCode, strictPair }, prepared }
 }
 
-export async function prepareLocalCoordinator(workspaceId: string, opusProvider: OpusProvider) {
+export async function prepareLocalCoordinator(
+  workspaceId: string,
+  opusProvider: WorkflowOpusProvider
+) {
   const { prepared } = await inspectLocalCoordinator({ workspaceId, opusProvider }, 'prepare')
   if (!prepared) {
     throw new Error(setupErrors.runtime_unavailable)

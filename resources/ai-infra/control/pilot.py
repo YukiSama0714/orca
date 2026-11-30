@@ -23,8 +23,8 @@ from stage_catalog import (
     ALL_REFERENCES, BUSINESS_REVIEWS, CAPABILITIES, ENGINE_GUIDE, ENGINE_GUIDE_STAGES,
     FOLLOW_PREDECESSORS, FORK_CAPABILITY, MEASUREMENT_KINDS, POST_G2_KINDS, PROFILE_FILES, ROLES,
     SMOKE_AUTHORS, SMOKE_REVIEWERS, STAGE_REFERENCES, SWARM_DESIGN_CAPABILITY, SWARM_DESIGN_GUIDE,
-    SWARM_DESIGN_STAGES, design_swarm_enabled, has_capability, profile_claim_names, remote_kind,
-    stage_parent_bounds,
+    SWARM_DESIGN_STAGES, design_swarm_enabled, has_capability, model_effort, profile_claim_names,
+    remote_kind, stage_parent_bounds,
 )
 from stage_prompts import render_stage_prompt
 
@@ -443,6 +443,8 @@ class Pilot:
             failure=load(self.control/'rejected'/repair/'decision.json')
             require(old['kind']==kind and old['parents']==refs and old['run']==spec['run'], 'repair would change assigned inputs or role')
             require(not (self.store/'stages'/repair).exists(), 'original has already been accepted')
+            if old.get('effort'):
+                spec['effort']=old['effort']
             spec['technical_repair']={k:failure[k] for k in ('stage','task','dispatch','session','reason','files')}
             if spec.get('profile_enabled') and 'profile_source' in failure:
                 original = failure['profile_source']
@@ -476,6 +478,11 @@ class Pilot:
             expected=FOLLOW_PREDECESSORS.get(kind)
             require(expected and parents.get(expected)==follow,'follow must address the author of the previous version')
             spec['continue_from']=expected
+            follow_spec=self.spec_file(follow)
+            if follow_spec.is_file() and (prior_effort := load(follow_spec).get('effort')):
+                spec['effort']=prior_effort
+        elif effort := model_effort(data['meta'], route or profile):
+            spec['effort']=effort
         if kind=='plan' and 'previous_plan' in parents:
             require(follow and 'previous_review' in parents,'revision requires the previous author and review')
 

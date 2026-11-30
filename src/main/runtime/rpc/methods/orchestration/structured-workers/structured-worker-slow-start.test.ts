@@ -1,17 +1,36 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LOCAL_EXECUTION_HOST_ID } from '../../../../../../shared/execution-host/execution-host'
+import { narrowStructuredLaunchSeedOptions } from '../../../../../../shared/native-chat/input/session-options/native-chat-session-option-defaults'
+import { acpStructuredAgentDefinition } from '../../../../../acp/session/acp-structured-agent-definitions'
+import { ANTIGRAVITY_LAUNCH_SPEC } from '../../../../../antigravity/antigravity-acp-launch-spec'
+import type { AgentSessionAttachParams } from '../../../../../native-chat/agent-session-wire/acquisition/structured-agent-session-attach'
 import {
   createQueuedMessageTestRig,
   type QueuedMessageTestRig
 } from '../../../../../native-chat/agent-session-wire/host/testing/structured-agent-session-queued-message-rig.test-fixture'
 import { eventually } from '../../../../../native-chat/agent-session-wire/host/testing/structured-agent-session-queued-message-rig-provider.test-fixture'
-import { HOST_TEST_SESSION as SESSION } from '../../../../../native-chat/agent-session-wire/host/testing/structured-agent-session-host-test-data.test-fixture'
+import {
+  HOST_TEST_NOW,
+  HOST_TEST_SESSION as SESSION
+} from '../../../../../native-chat/agent-session-wire/host/testing/structured-agent-session-host-test-data.test-fixture'
 import { setStructuredAgentSessionHost } from '../../../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
+import { StructuredAgentRegistry } from '../../../../../native-chat/agent-session-wire/providers/structured-agent-registry'
+import { claudeAndCodexDeclared } from '../../../../../native-chat/agent-session-wire/providers/testing/structured-agent-session-adapter-router.test-fixture'
 import {
   closeStructuredAgentSessionChild,
   STARTING_AGENT_STOPPING_REASON
 } from '../../../../agent-session/lifecycle/structured-agent-session-close'
+import type { OrcaRuntimeService } from '../../../../orca-runtime'
 import { observeStructuredSession } from '../../../../orchestration/terminal-authority/structured-sessions/structured-worker-authority'
-import { sendStructuredWorkerPreamble } from './orchestration-structured-worker-session'
+import {
+  resolveWorkerLaunchPreferences,
+  structuredWorkerLaunchReceipt
+} from '../worker/start/launch/worker-launch-preferences'
+import {
+  createStructuredWorkerSession,
+  releaseStructuredWorkerSession,
+  sendStructuredWorkerPreamble
+} from './orchestration-structured-worker-session'
 import type * as AwakeClock from '../../../../../power/awake-clock'
 
 // The startup ceiling reads this clock; pinning it keeps a loaded runner from passing the ceiling before the send budget ends.
@@ -22,9 +41,14 @@ vi.mock('../../../../../power/awake-clock', async (importOriginal) => {
 })
 
 let rig: QueuedMessageTestRig | null = null
+const createdSessions: string[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   pinnedNow = null
+  for (const sessionId of createdSessions.splice(0)) {
+    releaseStructuredWorkerSession(sessionId)
+  }
   setStructuredAgentSessionHost(null)
   await rig?.dispose()
   rig = null
@@ -134,5 +158,104 @@ describe('a structured worker whose agent is slow to start', () => {
     rig = current
     setStructuredAgentSessionHost(current.host)
     expect(await sendBrief(current)).toBe('pending')
+  })
+})
+
+describe('structured worker model and effort isolation', () => {
+  it('accepts antigravity xhigh/max and stops saved chat effort from leaking onto explicit --model workers', async () => {
+    const xhigh = resolveWorkerLaunchPreferences({
+      agent: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'xhigh'
+    })
+    expect(xhigh.preferences).toEqual({ model: 'gemini-4-neon', effort: 'xhigh' })
+    expect(
+      resolveWorkerLaunchPreferences({
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'max'
+      }).preferences
+    ).toEqual({ model: 'gemini-4-neon', effort: 'max' })
+
+    vi.spyOn(Date, 'now').mockReturnValue(HOST_TEST_NOW)
+    const codex = claudeAndCodexDeclared().registration('codex')!
+    const current = await createQueuedMessageTestRig({
+      hostDeps: {
+        agents: new StructuredAgentRegistry([
+          codex,
+          {
+            definition: acpStructuredAgentDefinition(ANTIGRAVITY_LAUNCH_SPEC),
+            adapter: codex.adapter
+          }
+        ])
+      }
+    })
+    rig = current
+    setStructuredAgentSessionHost(current.host)
+
+    const savedChatSelection = { model: 'gemini-4-neon', effort: 'low', permissionMode: 'auto' }
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: createStructuredWorkerSession uses only these runtime methods.
+    const runtime = {
+      ensureStructuredAgentSessionHost: async () => {},
+      publishStructuredAgentSessionTab: async () => {},
+      resolveStructuredAgentSessionCreateIntent: async (input: {
+        envelope: AgentSessionAttachParams['envelope']
+        agent: AgentSessionAttachParams['agent']
+      }): Promise<AgentSessionAttachParams> => ({
+        envelope: input.envelope,
+        location: {
+          executionHostId: LOCAL_EXECUTION_HOST_ID,
+          wslDistro: null,
+          workspaceId: 'wt-1',
+          workspaceKind: 'git-worktree'
+        },
+        provider: input.agent,
+        agent: input.agent,
+        accountHome: { variable: 'GEMINI_HOME', path: '/private-fixture/.gemini' },
+        options: savedChatSelection,
+        runtimeKind: 'native'
+      })
+    } as unknown as OrcaRuntimeService
+
+    const withXhigh = await createStructuredWorkerSession({
+      runtime,
+      worktreeId: 'wt-1',
+      agent: 'antigravity',
+      dispatchId: 'ctx_xhigh',
+      options: narrowStructuredLaunchSeedOptions(xhigh.preferences)
+    })
+    createdSessions.push(withXhigh.identity.sessionId)
+    expect(withXhigh.options).toEqual({ model: 'gemini-4-neon', effort: 'xhigh' })
+    expect(
+      current.host.deps.store.requireWritableRecord(withXhigh.identity.sessionId).permissionMode
+    ).toBe('auto')
+    expect(structuredWorkerLaunchReceipt(xhigh.receipt, withXhigh.options).effective).toEqual({
+      agent: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'xhigh'
+    })
+
+    const explicitModelOnly = await createStructuredWorkerSession({
+      runtime,
+      worktreeId: 'wt-1',
+      agent: 'antigravity',
+      dispatchId: 'ctx_model_only',
+      options: { model: 'gemini-4-neon' }
+    })
+    createdSessions.push(explicitModelOnly.identity.sessionId)
+    expect(explicitModelOnly.options).toEqual({ model: 'gemini-4-neon' })
+    expect(
+      current.host.deps.store.requireWritableRecord(explicitModelOnly.identity.sessionId)
+        .permissionMode
+    ).toBe('auto')
+
+    const inherited = await createStructuredWorkerSession({
+      runtime,
+      worktreeId: 'wt-1',
+      agent: 'antigravity',
+      dispatchId: 'ctx_default'
+    })
+    createdSessions.push(inherited.identity.sessionId)
+    expect(inherited.options).toEqual({ model: 'gemini-4-neon', effort: 'low' })
   })
 })

@@ -359,8 +359,11 @@ else:
         self.assertEqual(stage_catalog.model_route({"opusProvider": "codex"}, "opus"),
                          ("codex", "gpt-6.2-astra"))
         self.assertTrue(stage_catalog.design_swarm_enabled({"opusProvider": "antigravity_swarm"}))
+        self.assertEqual(stage_catalog.model_effort({"opusProvider": "antigravity_swarm"}, "opus"), "xhigh")
+        self.assertIsNone(stage_catalog.model_effort({"opusProvider": "antigravity_swarm"}, "gemini"))
         for provider in ("claude", "antigravity", "antigravity_gemini", "codex"):
             self.assertFalse(stage_catalog.design_swarm_enabled({"opusProvider": provider}))
+            self.assertIsNone(stage_catalog.model_effort({"opusProvider": provider}, "opus"))
         for bad in (
             {"opusProvider": "antigravity_swarm", "opusModel": "opus"},
             {"opusProvider": "codex", "opusModel": "claude-opus-5-5"},
@@ -3678,7 +3681,9 @@ os._exit(0)
         self.assertTrue(opus_draft.get("designSwarm"))
         self.assertNotIn("designSwarm", gemini_draft)
         self.assertTrue(self.assignment(opus_draft).get("design_swarm"))
+        self.assertEqual(self.assignment(opus_draft).get("effort"), "xhigh")
         self.assertNotIn("design_swarm", self.assignment(gemini_draft))
+        self.assertNotIn("effort", self.assignment(gemini_draft))
         # Blind-draft neutral inputs must remain symmetric across both authors.
         self.assertFalse((self.job(opus_draft) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).exists())
         opus_prompt = (self.pilot.control / "specs" / (opus_draft["id"] + ".txt")).read_text()
@@ -3692,6 +3697,7 @@ os._exit(0)
         self.assertEqual(self.native.dispatched[plan["id"]]["route"], "opus")
         self.assertTrue(plan.get("designSwarm"))
         self.assertTrue(self.assignment(plan).get("design_swarm"))
+        self.assertEqual(self.assignment(plan).get("effort"), "xhigh")
         self.assertTrue((self.job(plan) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).is_file())
         self.assertIn(stage_catalog.SWARM_DESIGN_GUIDE,
                       (self.pilot.control / "specs" / (plan["id"] + ".txt")).read_text())
@@ -3715,6 +3721,7 @@ os._exit(0)
         self.assertNotEqual(repair["id"], plan["id"])
         self.assertNotIn("designSwarm", repair)
         self.assertNotIn("design_swarm", self.assignment(repair))
+        self.assertEqual(self.assignment(repair).get("effort"), "xhigh")
         self.assertFalse((self.job(repair) / "inputs/references" / stage_catalog.SWARM_DESIGN_GUIDE).exists())
 
     def test_codex_and_non_swarm_runs_preserve_baseline_lock_and_routes(self):
@@ -3733,6 +3740,7 @@ os._exit(0)
         self.assertEqual((plan["provider"], plan["model"]), ("codex", "gpt-6.2-astra"))
         self.assertNotIn("designSwarm", plan)
         self.assertNotIn("design_swarm", self.assignment(plan))
+        self.assertNotIn("effort", self.assignment(plan))
         self.seal("plan")
         self.seal("review")
         self.seal("baseline")
@@ -3763,6 +3771,7 @@ os._exit(0)
         self.assertEqual((design["provider"], design["model"]), ("antigravity", "gemini-4-neon"))
         self.assertTrue(design.get("designSwarm"))
         self.assertTrue(engine.load(fork_pilot.spec_file(design["id"])).get("design_swarm"))
+        self.assertEqual(engine.load(fork_pilot.spec_file(design["id"])).get("effort"), "xhigh")
         self.assertTrue((fork_pilot.work / "jobs" / design["id"] / "inputs/references"
                          / stage_catalog.SWARM_DESIGN_GUIDE).is_file())
 
@@ -3896,6 +3905,126 @@ class ProposalRoute(unittest.TestCase):
                 (completed["provider"], completed["model"], completed["resolvedModel"]),
                 ("claude", "opus", "custom/account-mapping"),
             )
+
+    def test_antigravity_swarm_passes_xhigh_effort_and_rejects_mismatched_effective_effort(self):
+        session = "00000000-1111-4222-aaaa-333333333333"
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            save(
+                control / "run-meta.json",
+                {
+                    "run": "r",
+                    "terminal": "t",
+                    "workspaceId": "w",
+                    "opusProvider": "antigravity_swarm",
+                    "opusModel": "gemini-4-neon",
+                },
+            )
+            save(control / "specs" / "plan.json", {"stage": "plan", "kind": "plan", "effort": "xhigh"})
+            save(control / "specs" / "plan_v2.json", {"stage": "plan_v2", "kind": "plan", "effort": "xhigh"})
+            save(control / "specs" / "gemini.json", {"stage": "gemini", "kind": "gemini_draft"})
+            save(control / "specs" / "legacy.json", {"stage": "legacy", "kind": "plan"})
+            save(control / "specs" / "review.json", {"stage": "review", "kind": "review"})
+
+            started = {}
+            launch_by_dispatch = {}
+            dispatch_meta = {}
+            counter = 0
+
+            def invoke(command, *args):
+                nonlocal counter
+                if command == "worker-start":
+                    counter += 1
+                    title = args[args.index("--task-title") + 1]
+                    stage = title.split(" · ", 1)[1]
+                    started[stage] = list(args)
+                    dispatch_id, task_id = f"d{counter}", f"t{counter}"
+                    dispatch_meta[dispatch_id] = (stage, task_id, None)
+                    return {"dispatchId": dispatch_id, "taskId": task_id, "model": args[args.index("--model") + 1]}
+                if command == "send":
+                    counter += 1
+                    title = args[args.index("--subject") + 1]
+                    stage = title.split(" · ", 1)[1]
+                    parent = args[args.index("--to") + 1].removeprefix("dispatch:")
+                    dispatch_id, task_id = f"d{counter}", f"t{counter}"
+                    dispatch_meta[dispatch_id] = (stage, task_id, parent)
+                    return {"dispatchId": dispatch_id, "taskId": task_id}
+                if command == "worker-show":
+                    dispatch_id = args[args.index("--dispatch") + 1]
+                    stage, task_id, parent = dispatch_meta[dispatch_id]
+                    return {
+                        "dispatch": {
+                            "id": dispatch_id,
+                            "taskId": task_id,
+                            "runId": "r",
+                            "completedAt": "now",
+                            "processIncarnation": "structured:" + session,
+                            "followUpOf": parent,
+                        },
+                        "worker": {"startOptions": {"launch": launch_by_dispatch[stage]}},
+                    }
+                if command == "task-list":
+                    return {"tasks": [{"id": task_id, "status": "completed"} for _, task_id, _ in dispatch_meta.values()]}
+                if command == "inbox":
+                    return {
+                        "messages": [
+                            {
+                                "id": f"m-{dispatch_id}",
+                                "type": "worker_done",
+                                "payload": {"taskId": task_id, "dispatchId": dispatch_id, "outcome": "succeeded"},
+                            }
+                            for dispatch_id, (_, task_id, _) in dispatch_meta.items()
+                        ]
+                    }
+                raise AssertionError(command)
+
+            driver = NativeDriver(control, invoke)
+            prompt = control / "prompt.txt"
+            prompt.write_text("Design plan")
+
+            driver.dispatch("plan", "opus", prompt, [])
+            self.assertEqual(started["plan"][started["plan"].index("--agent") + 1], "antigravity")
+            self.assertEqual(started["plan"][started["plan"].index("--model") + 1], "gemini-4-neon")
+            self.assertEqual(started["plan"][started["plan"].index("--effort") + 1], "xhigh")
+
+            for bad_effective in (
+                {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+                {"agent": "antigravity", "model": "gemini-4-neon", "effort": None},
+                {"agent": "antigravity", "model": "gemini-4-neon"},
+            ):
+                launch_by_dispatch["plan"] = {"effective": bad_effective}
+                with self.assertRaisesRegex(ValueError, "Unexpected native launch effort"):
+                    driver.status("plan")
+
+            launch_by_dispatch["plan"] = {
+                "effective": {"agent": "antigravity", "model": "gemini-4-neon", "effort": "xhigh"}
+            }
+            settled = driver.status("plan")
+            self.assertEqual((settled["provider"], settled["model"], settled["effort"]), ("antigravity", "gemini-4-neon", "xhigh"))
+
+            # Follow-up rejects a downgraded effort and preserves xhigh when a resumed chat omits effort.
+            driver.dispatch("plan_v2", "opus", prompt, [], follow="plan")
+            launch_by_dispatch["plan_v2"] = {
+                "effective": {"agent": "antigravity", "model": "gemini-4-neon", "effort": "high"}
+            }
+            with self.assertRaisesRegex(ValueError, "Unexpected native launch effort"):
+                driver.status("plan_v2")
+            launch_by_dispatch["plan_v2"] = {"effective": {"agent": "antigravity", "model": "gemini-4-neon"}}
+            self.assertEqual(driver.status("plan_v2")["effort"], "xhigh")
+
+            # Gemini route, legacy spec without effort, and codex default medium all preserve prior behavior.
+            driver.dispatch("gemini", "gemini", prompt, [])
+            self.assertNotIn("--effort", started["gemini"])
+            launch_by_dispatch["gemini"] = {"effective": {"agent": "antigravity", "model": "gemini-4-neon"}}
+            self.assertNotIn("effort", driver.status("gemini"))
+
+            driver.dispatch("legacy", "opus", prompt, [])
+            self.assertNotIn("--effort", started["legacy"])
+            launch_by_dispatch["legacy"] = {"effective": {"agent": "antigravity", "model": "gemini-4-neon"}}
+            self.assertNotIn("effort", driver.status("legacy"))
+
+            driver.dispatch("review", "astra", prompt, [])
+            self.assertEqual(started["review"][started["review"].index("--effort") + 1], "medium")
 
 
 class CandidateTransport(unittest.TestCase):

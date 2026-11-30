@@ -424,7 +424,8 @@ class StrictBoundary(unittest.TestCase):
                     if op == "cli":
                         command, *args = payload["args"]
                         if command == "worker-start":
-                            calls.append((slot, args[args.index("--agent") + 1], args[args.index("--model") + 1]))
+                            effort = args[args.index("--effort") + 1] if "--effort" in args else None
+                            calls.append((slot, args[args.index("--agent") + 1], args[args.index("--model") + 1], effort))
                             return {
                                 "ok": True,
                                 "result": {
@@ -464,8 +465,8 @@ class StrictBoundary(unittest.TestCase):
                                    pair=cohort, isolationProof=proof)
                         pair.dispatch(root, config, row, job / "assignment.json", job / "prompt", job)
                 self.assertEqual(calls, [
-                    ("gemini", "antigravity", "gemini-4-neon"),
-                    ("opus", expected_agent, expected_model),
+                    ("gemini", "antigravity", "gemini-4-neon", None),
+                    ("opus", expected_agent, expected_model, "xhigh" if opus_provider == "antigravity_swarm" else "medium"),
                 ])
 
 

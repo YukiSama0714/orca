@@ -271,6 +271,12 @@ def design_swarm_enabled(meta):
     return bool(opus_provider_config(meta)[1].get("swarm"))
 
 
+def model_effort(meta, route):
+    if route == "opus":
+        return opus_provider_config(meta)[1].get("effort")
+    return _MODEL_ROUTES[route].get("effort")
+
+
 def model_route(meta, route):
     provider, legacy_model = MODELS[route]
     if route != "opus":
