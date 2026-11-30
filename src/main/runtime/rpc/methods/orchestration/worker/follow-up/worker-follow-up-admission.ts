@@ -76,7 +76,8 @@ export function createWorkerFollowUpQualification<
         kind: 'refused',
         error: new OrchestrationError(
           'consumer_fenced',
-          'worker-start needs the coordinator bound to the Run, or a worker on an active Dispatch in it.'
+          'worker-start needs the coordinator bound to the Run, or a worker on an active Dispatch in it.',
+          { effectsApplied: false }
         )
       }
     }

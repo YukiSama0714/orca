@@ -160,7 +160,8 @@ export async function prepareWorkerStart(
   if (!isWorkerStartTimeoutWithinTimerLimit(params.timeoutMs)) {
     throw new OrchestrationError(
       'invalid_argument',
-      '--timeout-ms is too large for worker-start transport grace; the derived timeout must fit within the timer limit.'
+      '--timeout-ms is too large for worker-start transport grace; the derived timeout must fit within the timer limit.',
+      { effectsApplied: false }
     )
   }
   if (params.on && params.terminal?.startsWith(ORCA_SESSION_ADDRESS_PREFIX)) {
@@ -253,7 +254,8 @@ export async function prepareWorkerStart(
   if (params.task && (!existingTask || existingTask.run_id !== bindRun().run.id)) {
     throw new OrchestrationError(
       'task_not_found',
-      `Task ${params.task} was not found in Run ${bindRun().run.id}.`
+      `Task ${params.task} was not found in Run ${bindRun().run.id}.`,
+      { effectsApplied: false }
     )
   }
   if (helperCreator && !followUp) {

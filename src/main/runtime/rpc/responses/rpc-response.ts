@@ -115,6 +115,10 @@ const STRUCTURED_RUNTIME_PASSTHROUGH_CODES: ReadonlySet<string> = new Set([
   'bot_reply_not_yours',
   // Its start failed before an agent ran, so there is no output to read.
   'worker_never_started',
+  'worker_agent_unavailable',
+  'worker_workspace_gone',
+  'worker_unverifiable',
+  'worker_not_restartable',
   'worker_identity_changed',
   'cursor_invalid',
   'cursor_dispatch_mismatch',
@@ -213,7 +217,8 @@ export function mapRuntimeError(id: string, meta: RpcEnvelopeMeta, error: unknow
     error instanceof Error &&
     'code' in error &&
     typeof (error as { code: unknown }).code === 'string' &&
-    COMPUTER_PASSTHROUGH_CODES.has((error as { code: string }).code)
+    COMPUTER_PASSTHROUGH_CODES.has((error as { code: string }).code) &&
+    (error as { data?: unknown }).data === undefined
   ) {
     const code = (error as { code: string }).code
     return errorResponse(id, meta, code, message, computerUseErrorRecoveryData(code, message))

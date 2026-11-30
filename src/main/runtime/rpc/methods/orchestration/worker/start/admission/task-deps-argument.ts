@@ -14,7 +14,8 @@ export function parseTaskDeps(value: string | undefined): string[] | undefined {
   } catch {
     throw new OrchestrationError(
       'invalid_argument',
-      'Invalid --deps: must be a JSON array of task IDs'
+      'Invalid --deps: must be a JSON array of task IDs',
+      { effectsApplied: false }
     )
   }
 }

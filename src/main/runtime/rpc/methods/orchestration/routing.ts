@@ -23,7 +23,9 @@ export function parseMessageTypes(rawTypes: string | undefined): MessageType[] |
     .filter(Boolean) as MessageType[] | undefined
   const invalidTypes = types?.filter((type) => !MESSAGE_TYPES.includes(type))
   if (invalidTypes && invalidTypes.length > 0) {
-    throw new OrchestrationError('invalid_argument', `Invalid --types: ${invalidTypes.join(',')}`)
+    throw new OrchestrationError('invalid_argument', `Invalid --types: ${invalidTypes.join(',')}`, {
+      effectsApplied: false
+    })
   }
   return types && types.length > 0 ? types : undefined
 }
@@ -73,7 +75,8 @@ export function resolveMessageRun(
   if (params.to?.startsWith('dispatch:') && !dispatch) {
     throw new OrchestrationError(
       'dispatch_not_found',
-      `Dispatch ${dispatchId ?? ''} was not found.`
+      `Dispatch ${dispatchId ?? ''} was not found.`,
+      { effectsApplied: false }
     )
   }
   const targetRunId = params.to?.startsWith('run:') ? params.to.slice('run:'.length) : undefined
@@ -89,15 +92,20 @@ export function resolveMessageRun(
     run = db.getCurrentRunForCoordinator(params.sender)
   }
   if (resolvedRunId && (!run || run.legacy === 1)) {
-    throw new OrchestrationError('run_not_found', `Run ${resolvedRunId} was not found.`)
+    throw new OrchestrationError('run_not_found', `Run ${resolvedRunId} was not found.`, {
+      effectsApplied: false
+    })
   }
   if (run && targetRunId && targetRunId !== run.id) {
-    throw new OrchestrationError('run_not_found', `Run ${targetRunId} was not found.`)
+    throw new OrchestrationError('run_not_found', `Run ${targetRunId} was not found.`, {
+      effectsApplied: false
+    })
   }
   if (run && dispatch && dispatch.run_id !== run.id) {
     throw new OrchestrationError(
       'dispatch_run_mismatch',
-      `Dispatch ${dispatch.id} belongs to Run ${dispatch.run_id}, not ${run.id}.`
+      `Dispatch ${dispatch.id} belongs to Run ${dispatch.run_id}, not ${run.id}.`,
+      { effectsApplied: false }
     )
   }
   // Payload/lifecycle Dispatch scopes mail; lifecycle validation checks Task/Dispatch mismatch.
@@ -121,7 +129,8 @@ export function resolveMessageRun(
         : `rerun with --run ${task.run_id} to reach the Task's Run, or --run ${run.id} to keep the inferred Run.`
       throw new OrchestrationError(
         'task_run_mismatch',
-        `Task ${task.id} belongs to Run ${task.run_id}, not the inferred Run ${run.id}. Nothing was sent; ${nextStep}`
+        `Task ${task.id} belongs to Run ${task.run_id}, not the inferred Run ${run.id}. Nothing was sent; ${nextStep}`,
+        { effectsApplied: false }
       )
     }
   }
@@ -191,7 +200,8 @@ export function remoteRunHomeUnreachable(
     : 'this terminal is not attached to one of its Dispatches'
   return new OrchestrationError(
     'run_home_unreachable',
-    `Run ${runId} lives on the computer that coordinates it, which isn't reachable from here: ${detached}. Nothing was sent.`
+    `Run ${runId} lives on the computer that coordinates it, which isn't reachable from here: ${detached}. Nothing was sent.`,
+    { effectsApplied: false }
   )
 }
 
@@ -203,7 +213,8 @@ export function rejectFederatedExplicitTarget(
   if (!federatedMessageNamesOnlyHome(params, homeRunId)) {
     throw new OrchestrationError(
       'invalid_argument',
-      'Federated Dispatch messages route to their Run home; omit --to and --run.'
+      'Federated Dispatch messages route to their Run home; omit --to and --run.',
+      { effectsApplied: false }
     )
   }
 }

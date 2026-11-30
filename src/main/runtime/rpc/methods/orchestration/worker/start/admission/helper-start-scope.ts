@@ -110,7 +110,8 @@ export function createHelperStartScope<D extends HelperDispatch>(
         kind: 'refused',
         error: new OrchestrationError(
           'task_not_found',
-          `Task ${args.task.id} was not last run by a helper of Dispatch ${creator.id}; start new helper work with --spec.`
+          `Task ${args.task.id} was not last run by a helper of Dispatch ${creator.id}; start new helper work with --spec.`,
+          { effectsApplied: false }
         )
       }
     }

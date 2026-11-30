@@ -13,13 +13,15 @@ export function assertSendParamsDeliverable(params: {
   ) {
     throw new OrchestrationError(
       'invalid_argument',
-      'worker_done requires outcome=succeeded|failed for a current Dispatch.'
+      'worker_done requires outcome=succeeded|failed for a current Dispatch.',
+      { effectsApplied: false }
     )
   }
   if (params.to?.startsWith('task:')) {
     throw new OrchestrationError(
       'invalid_argument',
-      'Task recipients are intentionally unsupported; use run:<id> or dispatch:<id>.'
+      'Task recipients are intentionally unsupported; use run:<id> or dispatch:<id>.',
+      { effectsApplied: false }
     )
   }
 }

@@ -130,6 +130,7 @@ export function refuseFinishedRemoteWorker(
 function finishedRemoteUnreachable(dispatchId: string): OrchestrationError {
   return new OrchestrationError(
     'run_home_unreachable',
-    `Dispatch ${dispatchId} has finished, and its coordinator runs on another computer that a finished worker cannot reach yet. Nothing was sent; give the message to the user instead.`
+    `Dispatch ${dispatchId} has finished, and its coordinator runs on another computer that a finished worker cannot reach yet. Nothing was sent; give the message to the user instead.`,
+    { effectsApplied: false }
   )
 }

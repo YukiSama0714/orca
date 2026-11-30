@@ -40,7 +40,7 @@ export function existingWorkerStartRunAdmission<
 }
 
 function fenced(message: string): OrchestrationError {
-  return new OrchestrationError('consumer_fenced', message)
+  return new OrchestrationError('consumer_fenced', message, { effectsApplied: false })
 }
 
 export function selectExistingWorkerStartRun<
