@@ -28,7 +28,7 @@ import remote_experiment
 import review_verdict
 import stage_catalog
 import strict_pair
-from native_driver import NativeDriver, model_route, save
+from native_driver import NativeDriver, NotSent, model_route, save
 from pilot import Pilot, has_capability
 from materials import digest, tree_files
 
@@ -3775,6 +3775,32 @@ os._exit(0)
         self.assertTrue((fork_pilot.work / "jobs" / design["id"] / "inputs/references"
                          / stage_catalog.SWARM_DESIGN_GUIDE).is_file())
 
+    def test_coordinator_override_preserves_lock_and_source_baseline(self):
+        self.frozen_source()
+        seen_from = []
+
+        def invoke(command, *args):
+            self.assertEqual(command, "worker-start")
+            seen_from.append(args[args.index("--from") + 1])
+            return {"dispatchId": "disp_ov", "taskId": "task_ov", "runId": "run_fixture"}
+
+        driver = NativeDriver(self.pilot.control, invoke)
+        prompt = self.pilot.control / "override.prompt.txt"
+        prompt.write_text("Check override provenance")
+        with patch.dict(
+            os.environ,
+            {
+                "ORCA_AI_INFRA_COORDINATOR_RUN": "run_fixture",
+                "ORCA_AI_INFRA_COORDINATOR_TERMINAL": "term_rebound",
+            },
+            clear=False,
+        ):
+            driver.dispatch("post_baseline_stage", "astra", prompt, [])
+        self.assertEqual(seen_from, ["term_rebound"])
+        self.assertEqual(engine.load(self.pilot.control / "run-meta.json")["terminal"], "terminal_fixture")
+        self.assertTrue(self.pilot.lock())
+        baseline_snapshot.verify_source_baseline(self.root)
+
 
 class ProposalRoute(unittest.TestCase):
     def test_pending_native_activity_uses_the_latest_bound_timestamp(self):
@@ -4293,6 +4319,285 @@ Path(args['--out']).write_text(json.dumps(dict(mode=mode, status='complete', ide
                 self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "owned")
             sample.side_effect = [([zombie], 0)] + [([zombie], 1)] * 3
             self.assertEqual(remote_worker._pgid_owned_by_attempt(meta), "unresolved")
+
+
+class NativeDriverResilience(unittest.TestCase):
+    def test_repeated_not_sent_dependency_failure_and_coordinator_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            workspace = fixture / "project"
+            workspace.mkdir()
+            engine.git(workspace, "init", "-q")
+            (workspace / "item.py").write_text("base")
+            engine.git(workspace, "add", "item.py")
+            engine.git(
+                workspace,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Base",
+            )
+            root = fixture / "run"
+            engine.operate(
+                root,
+                "create",
+                {
+                    "id": "resilience-fixture",
+                    "workspaceId": "ws-1",
+                    "workspace": str(workspace),
+                    "goal": "Verify coordinator override and NotSent ordering",
+                    "runId": "run_resilience",
+                    "terminal": "term_original",
+                },
+            )
+            pilot = Pilot(root)
+            prompt = pilot.control / "stage.prompt.txt"
+            prompt.write_text("Run stage")
+            calls = []
+            failures_remaining = 2
+
+            def invoke(command, *args):
+                nonlocal failures_remaining
+                calls.append((command, list(args)))
+                if command == "worker-start" and failures_remaining > 0:
+                    failures_remaining -= 1
+                    raise NotSent("consumer_fenced: coordinator closed")
+                if command == "worker-start":
+                    return {"dispatchId": "disp_ok", "taskId": "task_ok", "runId": "run_resilience"}
+                raise AssertionError(command)
+
+            driver = NativeDriver(pilot.control, invoke)
+            save(driver.file("dep_stage", "done"), {"task": "task_dep", "dispatch": "disp_dep", "native_status": "completed"})
+
+            # Repeated NotSent preserves not-sent.json and removes any stale error.json.
+            driver.file("s1", "error").write_text('{"requestId":"stale","error":"old"}\n')
+            for _ in range(2):
+                with self.assertRaises(NotSent):
+                    driver.dispatch("s1", "astra", prompt, ["dep_stage"])
+                self.assertTrue(driver.file("s1", "not-sent").is_file())
+                self.assertFalse(driver.file("s1", "error").exists())
+
+            # Dependency lookup failure before invoke must NOT unlink not-sent.json.
+            with self.assertRaises(FileNotFoundError):
+                driver.dispatch("s1", "astra", prompt, ["missing_dep"])
+            self.assertTrue(driver.file("s1", "not-sent").is_file())
+
+            # Mismatched run or allow_coordinator_override=False ignores env override.
+            with patch.dict(
+                os.environ,
+                {
+                    "ORCA_AI_INFRA_COORDINATOR_RUN": "run_other",
+                    "ORCA_AI_INFRA_COORDINATOR_TERMINAL": "term_rebound",
+                },
+                clear=False,
+            ):
+                self.assertEqual(driver.coordinator_terminal(), "term_original")
+            with patch.dict(
+                os.environ,
+                {
+                    "ORCA_AI_INFRA_COORDINATOR_RUN": "run_resilience",
+                    "ORCA_AI_INFRA_COORDINATOR_TERMINAL": "term_rebound",
+                },
+                clear=False,
+            ):
+                strict_driver = NativeDriver(pilot.control, invoke, allow_coordinator_override=False)
+                self.assertEqual(strict_driver.coordinator_terminal(), "term_original")
+                start = driver.dispatch("s1", "astra", prompt, ["dep_stage"])
+
+            self.assertEqual((start["dispatchId"], start["taskId"]), ("disp_ok", "task_ok"))
+            self.assertFalse(driver.file("s1", "not-sent").exists())
+            last_cmd, last_args = calls[-1]
+            self.assertEqual(last_cmd, "worker-start")
+            self.assertEqual(last_args[last_args.index("--from") + 1], "term_rebound")
+
+            # Provenance stays immutable and verifiable after coordinator override.
+            self.assertEqual(engine.load(pilot.control / "run-meta.json")["terminal"], "term_original")
+            self.assertTrue(pilot.lock())
+
+    def test_uncertain_failure_preserves_error_and_reconciles_completed_and_pending(self):
+        session_uuid = "11111111-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as folder:
+            control = Path(folder)
+            save(
+                control / "run-meta.json",
+                {
+                    "run": "run_rec",
+                    "terminal": "term_old",
+                    "workspaceId": "ws-1",
+                    "opusProvider": "claude",
+                    "opusModel": "opus",
+                },
+            )
+            prompt = control / "draft.txt"
+            prompt.write_text("Write design")
+
+            calls = []
+            mode = {"phase": "fail"}
+
+            def invoke(command, *args):
+                calls.append((command, list(args)))
+                if command == "worker-start":
+                    if mode["phase"] == "fail":
+                        raise RuntimeError("transport dropped after submit")
+                    raise AssertionError("reconciliation must never re-invoke worker-start")
+                if command == "request-show":
+                    return mode["request_show"]
+                if command == "task-list":
+                    return {"tasks": mode.get("tasks", [])}
+                if command == "worker-show":
+                    return mode["worker_show"]
+                if command == "worker-keep-open":
+                    if mode.get("fail_keep_open"):
+                        raise RuntimeError("best-effort keep-open failure")
+                    return {"ok": True}
+                if command == "inbox":
+                    return {
+                        "messages": [
+                            {
+                                "id": "m1",
+                                "type": "worker_done",
+                                "payload": {"taskId": "t_done", "dispatchId": "d_done", "outcome": "succeeded"},
+                            }
+                        ]
+                    }
+                raise AssertionError(command)
+
+            driver = NativeDriver(control, invoke)
+
+            # Uncertain failure writes error.json and leaves not-sent.json absent.
+            with self.assertRaisesRegex(RuntimeError, "transport dropped after submit"):
+                driver.dispatch("draft", "opus", prompt, [])
+            self.assertFalse(driver.file("draft", "not-sent").exists())
+            self.assertTrue(driver.file("draft", "error").is_file())
+
+            # Absent request-show refuses auto-resend and includes preserved last error.
+            mode["phase"] = "reconcile"
+            mode["request_show"] = {"state": "absent"}
+            with self.assertRaisesRegex(RuntimeError, r"\(absent\)\. Last error: transport dropped after submit"):
+                driver.dispatch("draft", "opus", prompt, [])
+
+            # Completed receipt with wrong runId, mismatched followUpOf, or missing dispatchId is refused.
+            for bad_receipt in (
+                None,
+                {"messageId": "m_plain"},
+                {"dispatchId": "d_bad", "taskId": "t_bad", "runId": "run_other"},
+                {"dispatchId": "d_bad", "taskId": "t_bad", "runId": "run_rec", "followUpOf": "d_unexpected"},
+            ):
+                mode["request_show"] = {"state": "completed", "receipt": bad_receipt}
+                with self.assertRaisesRegex(RuntimeError, r"\(completed\)\. Last error: transport dropped after submit"):
+                    driver.dispatch("draft", "opus", prompt, [])
+
+            # Valid completed receipt recovers session from effects & opus alias from launch.requested.model,
+            # calls best-effort worker-keep-open even if it fails, and cleans up error.json without calling worker-start.
+            mode["fail_keep_open"] = True
+            mode["request_show"] = {
+                "state": "completed",
+                "receipt": {
+                    "dispatchId": "d_done",
+                    "taskId": "t_done",
+                    "run": {"id": "run_rec"},
+                    "launch": {"requested": {"agent": "claude", "model": "opus"}},
+                    "effects": [{"kind": "terminal", "role": "agent", "sessionId": session_uuid}],
+                },
+            }
+            with patch.dict(
+                os.environ,
+                {"ORCA_AI_INFRA_COORDINATOR_RUN": "run_rec", "ORCA_AI_INFRA_COORDINATOR_TERMINAL": "term_new"},
+                clear=False,
+            ):
+                recovered = driver.dispatch("draft", "opus", prompt, [])
+            self.assertEqual(recovered["dispatchId"], "d_done")
+            self.assertEqual(recovered["taskId"], "t_done")
+            self.assertEqual(recovered["model"], "opus")
+            self.assertEqual(recovered["session"], "orca_session_id:" + session_uuid)
+            self.assertFalse(driver.file("draft", "error").exists())
+            self.assertIn(("worker-keep-open", ["--dispatch", "d_done"]), calls)
+            self.assertEqual(sum(1 for cmd, _ in calls if cmd == "worker-start"), 1)
+
+            # Recovered opus alias passes status() even when worker-show omits launch.requested.model.
+            mode["tasks"] = [{"id": "t_done", "status": "completed"}]
+            mode["worker_show"] = {
+                "dispatch": {
+                    "id": "d_done",
+                    "taskId": "t_done",
+                    "runId": "run_rec",
+                    "completedAt": "now",
+                    "processIncarnation": "structured:" + session_uuid,
+                },
+                "worker": {"startOptions": {"launch": {"effective": {"agent": "claude", "model": "claude-opus-5-5"}}}},
+            }
+            settled = driver.status("draft")
+            self.assertEqual((settled["provider"], settled["model"]), ("claude", "opus"))
+
+            # Pending state: receipt=None raises unsettled pending; accepted recovers via worker-show.
+            calls.clear()
+            mode["phase"] = "fail"
+            mode["fail_keep_open"] = False
+            with self.assertRaisesRegex(RuntimeError, "transport dropped after submit"):
+                driver.dispatch("pending_stage", "astra", prompt, [])
+            mode["phase"] = "reconcile"
+            mode["request_show"] = {"state": "pending", "receipt": None}
+            with self.assertRaisesRegex(RuntimeError, r"\(pending\)\. Last error: transport dropped after submit"):
+                driver.dispatch("pending_stage", "astra", prompt, [])
+            mode["request_show"] = {
+                "state": "pending",
+                "receipt": {"accepted": {"dispatchId": "d_pend", "taskId": "t_pend"}},
+            }
+            mode["worker_show"] = {
+                "dispatch": {
+                    "id": "d_pend",
+                    "taskId": "t_pend",
+                    "runId": "run_rec",
+                    "processIncarnation": "structured:" + session_uuid,
+                }
+            }
+            recovered_pending = driver.dispatch("pending_stage", "astra", prompt, [])
+            self.assertEqual(
+                (recovered_pending["dispatchId"], recovered_pending["taskId"], recovered_pending["session"]),
+                ("d_pend", "t_pend", "orca_session_id:" + session_uuid),
+            )
+            self.assertFalse(driver.file("pending_stage", "error").exists())
+            self.assertIn(("worker-keep-open", ["--dispatch", "d_pend"]), calls)
+            self.assertEqual(sum(1 for cmd, _ in calls if cmd == "worker-start"), 1)
+
+            # Follow-up recovery validates symmetric followUpOf and does NOT call worker-keep-open.
+            calls.clear()
+            mode["phase"] = "fail_send"
+            orig_invoke = driver.invoke
+
+            def send_invoke(command, *args):
+                if command == "send":
+                    calls.append((command, list(args)))
+                    if mode["phase"] == "fail_send":
+                        raise RuntimeError("send uncertain")
+                    raise AssertionError("follow-up reconciliation must not re-invoke send")
+                return orig_invoke(command, *args)
+
+            driver.invoke = send_invoke
+            with self.assertRaisesRegex(RuntimeError, "send uncertain"):
+                driver.dispatch("draft_rev", "opus", prompt, [], follow="draft")
+            mode["phase"] = "reconcile"
+            mode["request_show"] = {
+                "state": "completed",
+                "receipt": {"dispatchId": "d_rev", "taskId": "t_rev", "runId": "run_rec"},
+            }
+            with self.assertRaisesRegex(RuntimeError, r"\(completed\)\. Last error: send uncertain"):
+                driver.dispatch("draft_rev", "opus", prompt, [], follow="draft")
+            mode["request_show"] = {
+                "state": "completed",
+                "receipt": {
+                    "dispatchId": "d_rev",
+                    "taskId": "t_rev",
+                    "runId": "run_rec",
+                    "followUpOf": "d_done",
+                },
+            }
+            rev = driver.dispatch("draft_rev", "opus", prompt, [], follow="draft")
+            self.assertEqual((rev["dispatchId"], rev["followUpOf"]), ("d_rev", "d_done"))
+            self.assertFalse(any(cmd == "worker-keep-open" for cmd, _ in calls))
 
 
 if __name__ == "__main__":

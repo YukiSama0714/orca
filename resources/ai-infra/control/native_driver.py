@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import uuid
 
 from materials import digest, immutable
@@ -105,17 +106,223 @@ def result_or_raise(run):
     return response["result"]
 
 
+def start_record(receipt):
+    # Keep the public chat identity, not the raw terminal capabilities from the full receipt.
+    start = {
+        k: receipt[k]
+        for k in (
+            "taskId",
+            "dispatchId",
+            "runId",
+            "state",
+            "model",
+            "followUpOf",
+            "delivery",
+            "keptOpen",
+        )
+        if k in receipt
+    }
+    launch = receipt.get("launch")
+    requested = launch.get("requested") if isinstance(launch, dict) else None
+    if isinstance(requested, dict) and requested.get("model"):
+        start["model"] = requested["model"]
+    effects = receipt.get("effects")
+    sessions = {
+        e["sessionId"]
+        for e in (effects if isinstance(effects, list) else [])
+        if isinstance(e, dict)
+        and (e.get("kind"), e.get("role")) == ("terminal", "agent")
+        and re.fullmatch(SESSION_ID, e.get("sessionId") or "")
+    }
+    if len(sessions) == 1:
+        start["session"] = "orca_session_id:" + sessions.pop()
+    elif isinstance(receipt.get("session"), str) and receipt["session"]:
+        start["session"] = receipt["session"]
+    return start
+
+
 class NativeDriver:
-    def __init__(self, control, invoke=None):
+    def __init__(self, control, invoke=None, allow_coordinator_override=True):
         self.invoke = invoke or orca
         self.path = control / "native"
         self.path.mkdir(exist_ok=True)
         self.meta = load(control / "run-meta.json")
+        self.allow_coordinator_override = allow_coordinator_override
+
+    def coordinator_terminal(self):
+        if (
+            self.allow_coordinator_override
+            and os.environ.get("ORCA_AI_INFRA_COORDINATOR_RUN") == self.meta["run"]
+        ):
+            override = (os.environ.get("ORCA_AI_INFRA_COORDINATOR_TERMINAL") or "").strip()
+            if override:
+                return override
+        return self.meta["terminal"]
 
     def file(self, stage, kind):
         if not re.fullmatch("[a-zA-Z0-9_-]+", stage):
             raise ValueError("invalid stage")
         return self.path / (stage + "." + kind + ".json")
+
+    def _unlink_error(self, error_file):
+        try:
+            error_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _write_error(self, error_file, request_id, exc):
+        temp_path = None
+        try:
+            if self.path.is_symlink() or error_file.is_symlink():
+                return
+            payload = (
+                json.dumps(
+                    {"requestId": request_id, "error": str(exc)[:1800]},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode()
+            with tempfile.NamedTemporaryFile(dir=self.path, delete=False) as temp:
+                temp_path = Path(temp.name)
+                temp.write(payload)
+                temp.flush()
+            if error_file.is_symlink():
+                temp_path.unlink(missing_ok=True)
+                return
+            os.replace(temp_path, error_file)
+            temp_path = None
+        except OSError:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _last_error_suffix(self, error_file, request_id):
+        try:
+            if error_file.is_symlink() or not error_file.is_file():
+                return ""
+            recorded = load(error_file)
+            if (
+                isinstance(recorded, dict)
+                and recorded.get("requestId") == request_id
+                and isinstance(recorded.get("error"), str)
+                and recorded["error"].strip()
+            ):
+                return ". Last error: " + recorded["error"].strip()
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    def _record_start(self, prior, error_file, receipt, *, keep_open):
+        start = start_record(receipt)
+        save(prior, start)
+        self._unlink_error(error_file)
+        if keep_open and not receipt.get("keptOpen") and self.allow_coordinator_override:
+            try:
+                self.invoke("worker-keep-open", "--dispatch", start["dispatchId"])
+            except Exception:
+                pass
+        return start
+
+    def _reconcile_unsettled(
+        self, prior, error_file, body, prompt, title, follow, previous
+    ):
+        expected_parent = previous["dispatch"] if previous else None
+        suffix = self._last_error_suffix(error_file, body["requestId"])
+        result = self.invoke("request-show", "--request", body["requestId"], "--full")
+        state = result.get("state") if isinstance(result, dict) else None
+        if state == "completed":
+            receipt = result.get("receipt")
+            if isinstance(receipt, dict) and receipt.get("dispatchId") and receipt.get("taskId"):
+                run_info = receipt.get("run")
+                receipt_run = receipt.get("runId") or (
+                    run_info.get("id") if isinstance(run_info, dict) else None
+                )
+                if (
+                    receipt_run == self.meta["run"]
+                    and receipt.get("followUpOf") == expected_parent
+                ):
+                    return self._record_start(
+                        prior, error_file, receipt, keep_open=not previous
+                    )
+            raise RuntimeError(
+                "Unsettled native launch; inspect request "
+                + body["requestId"]
+                + " (completed)"
+                + suffix
+            )
+        if state == "pending":
+            receipt = result.get("receipt")
+            accepted = receipt.get("accepted") if isinstance(receipt, dict) else None
+            if (
+                isinstance(accepted, dict)
+                and accepted.get("dispatchId")
+                and accepted.get("taskId")
+            ):
+                exact = self.invoke(
+                    "worker-show", "--dispatch", accepted["dispatchId"], "--full"
+                )["dispatch"]
+                if (exact["taskId"], exact["runId"], exact.get("followUpOf")) == (
+                    accepted["taskId"],
+                    self.meta["run"],
+                    expected_parent,
+                ):
+                    recovered = {
+                        "dispatchId": accepted["dispatchId"],
+                        "taskId": accepted["taskId"],
+                    }
+                    if session := dispatch_session(exact):
+                        recovered["session"] = session
+                    return self._record_start(
+                        prior, error_file, recovered, keep_open=not previous
+                    )
+            raise RuntimeError(
+                "Unsettled native launch; inspect request "
+                + body["requestId"]
+                + " (pending)"
+                + suffix
+            )
+        if state == "absent":
+            tasks = self.invoke("task-list", "--run", self.meta["run"], "--full")["tasks"]
+            matches = [
+                j
+                for j in tasks
+                if j.get("dispatch_id")
+                and j.get("spec") == prompt.read_text()
+                and (j.get("task_title") == title or follow)
+            ]
+            if len(matches) == 1:
+                j = matches[0]
+                exact = self.invoke(
+                    "worker-show", "--dispatch", j["dispatch_id"], "--full"
+                )["dispatch"]
+                if (exact["taskId"], exact["runId"], exact.get("followUpOf")) == (
+                    j["id"],
+                    self.meta["run"],
+                    expected_parent,
+                ):
+                    recovered = {"dispatchId": j["dispatch_id"], "taskId": j["id"]}
+                    if session := dispatch_session(exact):
+                        recovered["session"] = session
+                    return self._record_start(
+                        prior, error_file, recovered, keep_open=not previous
+                    )
+            raise RuntimeError(
+                "Unsettled native launch; inspect request "
+                + body["requestId"]
+                + " (absent)"
+                + suffix
+            )
+        raise RuntimeError(
+            "Unsettled native launch; inspect request "
+            + body["requestId"]
+            + " ("
+            + str(state)
+            + ")"
+            + suffix
+        )
 
     def dispatch(self, stage, route, prompt, dependencies, follow=None):
         prior = self.file(stage, "start")
@@ -155,112 +362,76 @@ class NativeDriver:
                 raise ValueError("native dispatch has no original intent")
             return load(prior)
         unsent = self.file(stage, "not-sent")
+        error_file = self.file(stage, "error")
         if intent.exists() and not unsent.exists():
-            result = self.invoke("request-show", "--request", body["requestId"], "--full")
-            if result["state"] == "absent":
-                tasks = self.invoke("task-list", "--run", self.meta["run"], "--full")["tasks"]
-                matches = [
-                    j
-                    for j in tasks
-                    if j.get("dispatch_id")
-                    and j.get("spec") == prompt.read_text()
-                    and (j.get("task_title") == title or follow)
-                ]
-                if len(matches) == 1:
-                    j = matches[0]
-                    exact = self.invoke(
-                        "worker-show", "--dispatch", j["dispatch_id"], "--full"
-                    )["dispatch"]
-                    expected_parent = previous["dispatch"] if previous else None
-                    if (exact["taskId"], exact["runId"], exact.get("followUpOf")) == (
-                        j["id"],
-                        self.meta["run"],
-                        expected_parent,
-                    ):
-                        recovered = {"dispatchId": j["dispatch_id"], "taskId": j["id"]}
-                        if session := dispatch_session(exact):
-                            recovered["session"] = session
-                        save(prior, recovered)
-                        return recovered
-            if result["state"] not in ("completed", "pending"):
-                raise RuntimeError(
-                    "Unsettled native launch; inspect request "
-                    + body["requestId"]
-                    + " ("
-                    + result["state"]
-                    + ")"
-                )
-        else:
-            save(intent, body)
+            return self._reconcile_unsettled(
+                prior, error_file, body, prompt, title, follow, previous
+            )
         common = [
             "--run",
             self.meta["run"],
             "--from",
-            self.meta["terminal"],
+            self.coordinator_terminal(),
             "--retry-request",
             body["requestId"],
         ]
+        if previous:
+            command = "send"
+            invoke_args = [
+                *common,
+                "--to",
+                "dispatch:" + previous["dispatch"],
+                "--subject",
+                title,
+                "--body-file",
+                str(prompt),
+                "--full",
+            ]
+        else:
+            command = "worker-start"
+            args = [
+                "--worktree",
+                "id:" + self.meta["workspaceId"],
+                "--agent",
+                agent,
+                "--model",
+                model,
+                "--spec-file",
+                str(prompt),
+                "--task-title",
+                title,
+                "--keep-open",
+            ]
+            launch_effort = effort or ("medium" if agent in ("codex", "claude") else None)
+            if launch_effort:
+                args += ["--effort", launch_effort]
+            if dependencies:
+                args += [
+                    "--deps",
+                    json.dumps([self.status(s)["task"] for s in dependencies]),
+                ]
+            invoke_args = [*common, *args, "--full"]
+        if not intent.exists():
+            save(intent, body)
         if unsent.exists():
             unsent.unlink()
         try:
-            if previous:
-                receipt = self.invoke(
-                    "send",
-                    *common,
-                    "--to",
-                    "dispatch:" + previous["dispatch"],
-                    "--subject",
-                    title,
-                    "--body-file",
-                    str(prompt),
-                    "--full",
-                )
-            else:
-                args = [
-                    "--worktree",
-                    "id:" + self.meta["workspaceId"],
-                    "--agent",
-                    agent,
-                    "--model",
-                    model,
-                    "--spec-file",
-                    str(prompt),
-                    "--task-title",
-                    title,
-                    "--keep-open",
-                ]
-                launch_effort = effort or ("medium" if agent in ("codex", "claude") else None)
-                if launch_effort:
-                    args += ["--effort", launch_effort]
-                if dependencies:
-                    args += [
-                        "--deps",
-                        json.dumps([self.status(s)["task"] for s in dependencies]),
-                    ]
-                receipt = self.invoke("worker-start", *common, *args, "--full")
+            receipt = self.invoke(command, *invoke_args)
         except NotSent:
             save(unsent, body)
+            self._unlink_error(error_file)
+            raise
+        except Exception as exc:
+            self._write_error(error_file, body["requestId"], exc)
             raise
         if not receipt.get("dispatchId") or not receipt.get("taskId"):
-            raise RuntimeError(
+            exc = RuntimeError(
                 "Native launch has no task/dispatch. Reconcile request "
                 + body["requestId"]
             )
-        # Keep the public chat identity, not the raw terminal capabilities from the full receipt.
-        start = {k: receipt[k] for k in ("taskId", "dispatchId", "runId", "state", "model",
-                                          "followUpOf", "delivery", "keptOpen") if k in receipt}
-        requested = (receipt.get("launch") or {}).get("requested") or {}
-        if requested.get("model"):
-            start["model"] = requested["model"]
-        sessions = {
-            e["sessionId"] for e in receipt.get("effects", [])
-            if (e.get("kind"), e.get("role")) == ("terminal", "agent")
-            and re.fullmatch(SESSION_ID, e.get("sessionId") or "")
-        }
-        if len(sessions) == 1:
-            start["session"] = "orca_session_id:" + sessions.pop()
-        save(prior, start)
-        return start
+            self._write_error(error_file, body["requestId"], exc)
+            raise exc
+        return self._record_start(prior, error_file, receipt, keep_open=False)
 
     def status(self, stage):
         completed = self.file(stage, "done")

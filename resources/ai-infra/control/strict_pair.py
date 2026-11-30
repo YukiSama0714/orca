@@ -228,7 +228,7 @@ class Author:
                 **({"opusModel": meta["opusModel"]} if "opusModel" in meta else {}),
             ),
         )
-        self.native = NativeDriver(self.folder, self.invoke)
+        self.native = NativeDriver(self.folder, self.invoke, allow_coordinator_override=False)
         self.follow = row.get("repair") or row.get("follow")
         if self.follow:
             require(
