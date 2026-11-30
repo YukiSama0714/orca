@@ -14,7 +14,7 @@ export async function runWorkflowProgram(
   script: string,
   args: string[],
   input: unknown,
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; env?: Record<string, string> }
 ): Promise<unknown> {
   const userData = app.getPath('userData')
   const env: Record<string, string> = {}
@@ -22,6 +22,11 @@ export async function runWorkflowProgram(
     if (value !== undefined) {
       env[name] = value
     }
+  }
+  delete env.ORCA_AI_INFRA_COORDINATOR_RUN
+  delete env.ORCA_AI_INFRA_COORDINATOR_TERMINAL
+  if (options?.env) {
+    Object.assign(env, options.env)
   }
   const launcher = app.isPackaged
     ? getBundledLauncherPath(process.platform, process.resourcesPath)

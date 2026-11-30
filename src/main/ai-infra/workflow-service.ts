@@ -19,6 +19,7 @@ import {
   type WorkflowAdmission
 } from './workflow-admission-record'
 import { admitWorkflow } from './workflow-entry-store'
+import { runWithWorkflowCoordinator } from './workflow-coordinator'
 import { engine, runIds, runSegments } from './workflow-engine'
 import { bindFork, executeFork, prepareFork, StaleForkError } from './workflow-fork-admission'
 import {
@@ -184,7 +185,7 @@ export function advanceWorkflow(id: string): Promise<AiInfraRun> {
     try {
       return before.phase === 'initialize'
         ? await initializeWorkflowRun(id, admission)
-        : await updateWorkflowView(id, admission, 'collect')
+        : await updateWorkflowView(id, admission, 'collect', undefined, undefined, before)
     } catch (error) {
       clearWorkflowTimer(id)
       await trySaveView(id, markRecoveryRequired(before, errorMessage(error)))
@@ -235,7 +236,7 @@ export function resumeWorkflow(id: string) {
         cached?.status === 'recovery_required' &&
         errorMessage(error).includes('only a paused workflow can be resumed')
       ) {
-        return updateWorkflowView(id, admission, 'collect', undefined, 0)
+        return updateWorkflowView(id, admission, 'collect', undefined, 0, cached)
       }
       throw error
     }
@@ -288,9 +289,13 @@ async function updateWorkflowView(
   admission: WorkflowAdmission,
   action: string,
   input?: unknown,
-  delayMs?: number
+  delayMs?: number,
+  before?: AiInfraRun
 ) {
-  return publishRun(id, admission, await engine(id, action, input), delayMs)
+  const raw = await runWithWorkflowCoordinator(id, admission, action, before, (env) =>
+    engine(id, action, input, env ? { env } : undefined)
+  )
+  return publishRun(id, admission, raw, delayMs)
 }
 
 async function publishRun(

@@ -36,7 +36,14 @@ vi.mock('../../orca-profiles/profile-storage-paths', () => ({
 }))
 vi.mock('../workflow-coordinator', () => ({
   prepareLocalCoordinator: async () => ({ workspace: fixture.userData, opusModel: 'opus' }),
-  bindWorkflowRun: async () => ({ terminal: 'coordinator-handle', runId: 'native-run' })
+  bindWorkflowRun: async () => ({ terminal: 'coordinator-handle', runId: 'native-run' }),
+  runWithWorkflowCoordinator: async (
+    _id: string,
+    _admission: unknown,
+    _action: string,
+    _before: unknown,
+    execute: (env: undefined) => Promise<unknown>
+  ) => execute(undefined)
 }))
 vi.mock('node:fs/promises', async (load) => {
   const fs = await load<typeof FsPromises>()

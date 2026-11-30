@@ -73,7 +73,8 @@ vi.mock('../../runtime/rpc/methods/orchestration/runs/run-scope', () => ({
   resolveOrchestrationCaller: () => ({})
 }))
 vi.mock('../../runtime/rpc/methods/orchestration/runs/runs', () => ({
-  createBoundRun: fixture.createRun
+  createBoundRun: fixture.createRun,
+  rebindRunToCoordinator: vi.fn()
 }))
 vi.mock('../workflow-process', () => ({
   workflowProfileDirectory: () => join(fixture.profile, 'ai-infra'),

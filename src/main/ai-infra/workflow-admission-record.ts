@@ -28,6 +28,8 @@ const creationRequestSchema = lazyZodSchema(() =>
     .extend({
       id: z.uuid().optional(),
       workspaceId: aiInfraCreate.shape.workspaceId.optional(),
+      runId: z.string().min(1).optional(),
+      terminal: z.string().min(1).optional(),
       facts: z.string().max(120000).nullish(),
       executionTarget: frozenExecutionTargetSchema.optional()
     })

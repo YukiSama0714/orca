@@ -22,9 +22,17 @@ export function isMissing(error: unknown) {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT'
 }
 
-export async function engine(id: string, action: string, input: unknown = {}) {
+export async function engine(
+  id: string,
+  action: string,
+  input: unknown = {},
+  options?: Parameters<typeof runWorkflowProgram>[3]
+) {
   const directory = await resolveContainedProfileDirectory(runSegments(id))
-  return runWorkflowProgram('engine.py', ['--root', directory.path, action], input)
+  const args = ['--root', directory.path, action]
+  return options === undefined
+    ? runWorkflowProgram('engine.py', args, input)
+    : runWorkflowProgram('engine.py', args, input, options)
 }
 
 export async function runIds() {

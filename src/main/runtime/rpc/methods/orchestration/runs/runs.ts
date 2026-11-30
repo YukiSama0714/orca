@@ -47,6 +47,44 @@ export function createBoundRun(
   return run
 }
 
+/** Rebind an existing Run to a live coordinator, canceling waiters and withdrawing stale chat mail. */
+export function rebindRunToCoordinator(
+  runtime: OrcaRuntimeService,
+  caller: OrchestrationCallerIdentity,
+  from: string,
+  runId: string,
+  options?: {
+    takeoverLegacy?: boolean
+    legacyCoordinatorAuthority?: Parameters<
+      ReturnType<OrcaRuntimeService['getOrchestrationDb']>['bindRun']
+    >[0]['legacyCoordinatorAuthority']
+  }
+): RunRow {
+  const db = runtime.getOrchestrationDb()
+  const priorRuns = db.runsBoundToCoordinator(caller)
+  const run = db.bindRun({
+    runId,
+    coordinatorHandle: caller.terminalHandle,
+    coordinatorPaneKey: caller.paneKey,
+    coordinatorOrcaSessionId: caller.orcaSessionId,
+    takeoverLegacy: options?.takeoverLegacy,
+    legacyCoordinatorAuthority: options?.legacyCoordinatorAuthority
+  })
+  if (!run) {
+    throw new OrchestrationError('run_not_found', `Run ${runId} was not found or is inspect-only.`)
+  }
+  runtime.cancelMessageWaiters(from)
+  cancelBoundDispatchWaiters(runtime, caller, run.id)
+  // run-use keeps only this Run, so every Run it held before has a new or no consumer.
+  const moved = [...new Set([runId, ...priorRuns.map((prior) => prior.id)])].map(
+    (id) => `run:${id}`
+  )
+  moved.forEach((mailbox) => runtime.cancelMessageWaiters(mailbox))
+  // The former coordinator's waiting report cards are the new one's mail now.
+  runtime.withdrawStaleChatMail(moved)
+  return run
+}
+
 export const ORCHESTRATION_RUN_METHODS = [
   defineOrchestrationMethod({
     name: 'orchestration.runCreate',
@@ -103,30 +141,10 @@ export const ORCHESTRATION_RUN_METHODS = [
         )
       }
       assertCallerHandleMatchesEvidence(runtime, params.from, orchestrationCompatibilityEvidence)
-      const priorRuns = db.runsBoundToCoordinator(caller)
-      const run = db.bindRun({
-        runId: params.id,
-        coordinatorHandle: caller.terminalHandle,
-        coordinatorPaneKey: caller.paneKey,
-        coordinatorOrcaSessionId: caller.orcaSessionId,
+      const run = rebindRunToCoordinator(runtime, caller, params.from, params.id, {
         takeoverLegacy: params.takeoverLegacy,
         legacyCoordinatorAuthority
       })
-      if (!run) {
-        throw new OrchestrationError(
-          'run_not_found',
-          `Run ${params.id} was not found or is inspect-only.`
-        )
-      }
-      runtime.cancelMessageWaiters(params.from)
-      cancelBoundDispatchWaiters(runtime, caller, run.id)
-      // run-use keeps only this Run, so every Run it held before has a new or no consumer.
-      const moved = [...new Set([params.id, ...priorRuns.map((prior) => prior.id)])].map(
-        (runId) => `run:${runId}`
-      )
-      moved.forEach((mailbox) => runtime.cancelMessageWaiters(mailbox))
-      // The former coordinator's waiting report cards are the new one's mail now.
-      runtime.withdrawStaleChatMail(moved)
       return { run: exposeRun(run) }
     }
   }),

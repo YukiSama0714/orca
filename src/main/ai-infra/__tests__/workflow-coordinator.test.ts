@@ -4,9 +4,19 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentSessionModelCatalogResult } from '../../../shared/agent-session/agent-session-wire'
-import type { AiInfraPreflightCheck } from '../../../shared/ai-infra/workflow'
+import type { AiInfraPreflightCheck, AiInfraRun } from '../../../shared/ai-infra/workflow'
+import { OrchestrationDb } from '../../runtime/orchestration/db/orchestration-db'
+import { retireCoordinatorPaneRuns } from '../../runtime/orchestration/db/runs/retired-coordinator-runs'
+import type * as RunScope from '../../runtime/rpc/methods/orchestration/runs/run-scope'
+import type * as RunsModule from '../../runtime/rpc/methods/orchestration/runs/runs'
 import { freezeStrictPair, inspectStrictPairConfig } from '../strict-pair-config'
-import { inspectLocalCoordinator, prepareLocalCoordinator } from '../workflow-coordinator'
+import type { WorkflowAdmission } from '../workflow-admission-record'
+import {
+  ensureWorkflowCoordinatorEnv,
+  inspectLocalCoordinator,
+  prepareLocalCoordinator,
+  runWithWorkflowCoordinator
+} from '../workflow-coordinator'
 import type * as profileFileStore from '../profile-file-store'
 
 type Agent = AiInfraPreflightCheck['agent']
@@ -24,6 +34,19 @@ const fixture = vi.hoisted(() => {
     >
     runWorkflowProgram: ReturnType<typeof vi.fn>
     delayedRead: ReturnType<ReadPrivateFile> | undefined
+    db: OrchestrationDb | null
+    getTerminalPaneKey: ReturnType<typeof vi.fn<(handle: string) => string | null>>
+    getLiveTerminalPaneKey: ReturnType<typeof vi.fn<(handle: string) => string | null>>
+    getTerminalHandleForPaneKey: ReturnType<typeof vi.fn<(paneKey: string) => string | null>>
+    showTerminal: ReturnType<typeof vi.fn<(handle: string) => Promise<{ worktreeId: string }>>>
+    createTerminal: ReturnType<
+      typeof vi.fn<
+        (selector: string, options: Record<string, unknown>) => Promise<{ handle: string }>
+      >
+    >
+    closeTerminal: ReturnType<typeof vi.fn<(handle: string) => Promise<{ ptyKilled: boolean }>>>
+    cancelMessageWaiters: ReturnType<typeof vi.fn<(...args: unknown[]) => void>>
+    withdrawStaleChatMail: ReturnType<typeof vi.fn<(...args: unknown[]) => void>>
   } = {
     userData: '',
     profileDirectory: '',
@@ -31,7 +54,17 @@ const fixture = vi.hoisted(() => {
     resolveWorkspace: vi.fn<() => Promise<string>>(),
     catalogRead: vi.fn<(request: CatalogRequest) => Promise<AgentSessionModelCatalogResult>>(),
     runWorkflowProgram: vi.fn(),
-    delayedRead: undefined
+    delayedRead: undefined,
+    db: null,
+    getTerminalPaneKey: vi.fn<(handle: string) => string | null>(),
+    getLiveTerminalPaneKey: vi.fn<(handle: string) => string | null>(),
+    getTerminalHandleForPaneKey: vi.fn<(paneKey: string) => string | null>(),
+    showTerminal: vi.fn<(handle: string) => Promise<{ worktreeId: string }>>(),
+    createTerminal:
+      vi.fn<(selector: string, options: Record<string, unknown>) => Promise<{ handle: string }>>(),
+    closeTerminal: vi.fn<(handle: string) => Promise<{ ptyKilled: boolean }>>(),
+    cancelMessageWaiters: vi.fn<(...args: unknown[]) => void>(),
+    withdrawStaleChatMail: vi.fn<(...args: unknown[]) => void>()
   }
   return state
 })
@@ -45,7 +78,24 @@ vi.mock('../../startup/main-process-state', () => ({
         requireStore: () => ({ getSettings: () => fixture.chatSettings }),
         resolveStructuredAgentSessionLocalWorkspacePath: fixture.resolveWorkspace,
         structuredAgentModelCatalog: async () => ({ read: fixture.catalogRead }),
-        getStructuredAgentSessionCreateSupport: async () => ({ supported: true })
+        getStructuredAgentSessionCreateSupport: async () => ({ supported: true }),
+        getExistingOrchestrationDb: () => fixture.db,
+        getOrchestrationDb: () => {
+          if (!fixture.db) {
+            throw new Error('No orchestration DB in this test.')
+          }
+          return fixture.db
+        },
+        getTerminalPaneKey: (handle: string) => fixture.getTerminalPaneKey(handle),
+        getLiveTerminalPaneKey: (handle: string) => fixture.getLiveTerminalPaneKey(handle),
+        getTerminalHandleForPaneKey: (paneKey: string) =>
+          fixture.getTerminalHandleForPaneKey(paneKey),
+        showTerminal: (handle: string) => fixture.showTerminal(handle),
+        createTerminal: (selector: string, options: Record<string, unknown>) =>
+          fixture.createTerminal(selector, options),
+        closeTerminal: (handle: string) => fixture.closeTerminal(handle),
+        cancelMessageWaiters: (...args: unknown[]) => fixture.cancelMessageWaiters(...args),
+        withdrawStaleChatMail: (...args: unknown[]) => fixture.withdrawStaleChatMail(...args)
       }
     }
   }
@@ -53,16 +103,29 @@ vi.mock('../../startup/main-process-state', () => ({
 vi.mock('../../orca-profiles/profile-storage-paths', () => ({
   getProfileUserDataPath: () => fixture.userData
 }))
-vi.mock('../../runtime/rpc/methods/orchestration/runs/run-scope', () => ({
-  resolveOrchestrationCaller: () => {
-    throw new Error('This test starts no coordinator.')
+vi.mock('../../runtime/rpc/methods/orchestration/runs/run-scope', async (load) => {
+  const actual = await load<typeof RunScope>()
+  return {
+    ...actual,
+    resolveOrchestrationCaller: (...args: Parameters<typeof actual.resolveOrchestrationCaller>) => {
+      if (!fixture.db) {
+        throw new Error('This test starts no coordinator.')
+      }
+      return actual.resolveOrchestrationCaller(...args)
+    }
   }
-}))
-vi.mock('../../runtime/rpc/methods/orchestration/runs/runs', () => ({
-  createBoundRun: () => {
-    throw new Error('This test starts no coordinator.')
+})
+vi.mock('../../runtime/rpc/methods/orchestration/runs/runs', async (load) => {
+  const actual = await load<typeof RunsModule>()
+  return {
+    ...actual,
+    createBoundRun: () => {
+      throw new Error('This test starts no coordinator.')
+    },
+    rebindRunToCoordinator: (...args: Parameters<typeof actual.rebindRunToCoordinator>) =>
+      actual.rebindRunToCoordinator(...args)
   }
-}))
+})
 vi.mock('../workflow-process', () => ({
   workflowResourcePath: (name: string) => join(process.cwd(), 'resources', 'ai-infra', name),
   runWorkflowProgram: fixture.runWorkflowProgram
@@ -104,10 +167,21 @@ beforeEach(async () => {
   fixture.catalogRead.mockReset().mockImplementation(async ({ agent }) => listing(agent))
   fixture.runWorkflowProgram.mockReset()
   fixture.delayedRead = undefined
+  fixture.db = null
+  fixture.getTerminalPaneKey.mockReset().mockReturnValue(null)
+  fixture.getLiveTerminalPaneKey.mockReset().mockReturnValue(null)
+  fixture.getTerminalHandleForPaneKey.mockReset().mockReturnValue(null)
+  fixture.showTerminal.mockReset()
+  fixture.createTerminal.mockReset()
+  fixture.closeTerminal.mockReset().mockResolvedValue({ ptyKilled: true })
+  fixture.cancelMessageWaiters.mockReset()
+  fixture.withdrawStaleChatMail.mockReset()
 })
 
 afterEach(async () => {
   vi.useRealTimers()
+  fixture.db?.close()
+  fixture.db = null
   await rm(fixture.userData, { recursive: true, force: true })
 })
 
@@ -393,4 +467,256 @@ it('requires xhigh effort for antigravity_swarm when listed Antigravity models e
   )
   expect(ready.preflight.ready).toBe(true)
   expect(ready.prepared?.opusModel).toBe('gemini-4-neon')
+})
+
+describe('automatic coordinator terminal rebind', () => {
+  const OLD_PANE = 'tab_old:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const NEW_PANE = 'tab_new:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const MOVED_PANE = 'tab_moved:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+
+  function makeView(id: string, overrides: Partial<AiInfraRun> = {}): AiInfraRun {
+    return {
+      id,
+      workspaceId: 'workspace',
+      goal: 'Ship faster',
+      phase: 'research',
+      status: 'running',
+      updatedAt: '2026-11-30T00:00:00.000Z',
+      location: 'local',
+      stages: [],
+      ...overrides
+    }
+  }
+
+  function makeAdmission(id: string, runId: string, workspaceId = 'workspace'): WorkflowAdmission {
+    return {
+      kind: 'creation',
+      record: { id, goal: 'Ship faster', runId, workspaceId },
+      raw: { id, goal: 'Ship faster', runId, workspaceId }
+    }
+  }
+
+  function setupLocalRun(initialHandle = 'term_old', initialPane = OLD_PANE) {
+    const db = new OrchestrationDb(':memory:')
+    fixture.db = db
+    const run = db.createRun({
+      objective: 'Ship faster',
+      coordinatorHandle: initialHandle,
+      coordinatorPaneKey: initialPane
+    })
+    const liveTerminals = new Map<string, { paneKey: string; worktreeId: string }>()
+    let spawnCount = 0
+    fixture.getTerminalPaneKey.mockImplementation((h) => liveTerminals.get(h)?.paneKey ?? null)
+    fixture.getLiveTerminalPaneKey.mockImplementation((h) => liveTerminals.get(h)?.paneKey ?? null)
+    fixture.getTerminalHandleForPaneKey.mockImplementation((pane) => {
+      for (const [handle, info] of liveTerminals) {
+        if (info.paneKey === pane || info.paneKey.endsWith(pane.slice(pane.indexOf(':')))) {
+          return handle
+        }
+      }
+      return null
+    })
+    fixture.showTerminal.mockImplementation(async (handle) => {
+      const info = liveTerminals.get(handle)
+      if (!info) {
+        throw new Error('terminal_handle_stale')
+      }
+      return { worktreeId: info.worktreeId }
+    })
+    fixture.createTerminal.mockImplementation(async (selector) => {
+      const handle = `term_rebound_${++spawnCount}`
+      const paneKey =
+        spawnCount === 1
+          ? NEW_PANE
+          : `tab_${spawnCount}:cccccccc-cccc-4ccc-8ccc-ccccccccccc${spawnCount}`
+      liveTerminals.set(handle, { paneKey, worktreeId: selector.replace(/^id:/, '') })
+      return { handle }
+    })
+    return { db, run, liveTerminals }
+  }
+
+  it('spawns one background terminal on retired coordinator, rebinds DB, and reuses reminted handles', async () => {
+    const { db, run, liveTerminals } = setupLocalRun()
+    const workflowId = randomUUID()
+    const admission = makeAdmission(workflowId, run.id)
+    retireCoordinatorPaneRuns(db, OLD_PANE)
+
+    const readyBefore = makeView(workflowId, {
+      status: 'running',
+      stages: [
+        { id: 's1', role: 'research', model: 'gpt-6.2-astra', status: 'ready', artifacts: [] }
+      ]
+    })
+    const rebound = await ensureWorkflowCoordinatorEnv(
+      workflowId,
+      admission,
+      'collect',
+      readyBefore
+    )
+    expect(rebound).toEqual({
+      ORCA_AI_INFRA_COORDINATOR_RUN: run.id,
+      ORCA_AI_INFRA_COORDINATOR_TERMINAL: 'term_rebound_1'
+    })
+    expect(fixture.createTerminal).toHaveBeenCalledTimes(1)
+    expect(fixture.createTerminal).toHaveBeenCalledWith('id:workspace', {
+      title: 'AI Infra · Coordinator',
+      focus: false,
+      activate: false,
+      surfaceOwner: false
+    })
+    expect(db.getRun(run.id)).toMatchObject({
+      coordinator_handle: 'term_rebound_1',
+      coordinator_pane_key: NEW_PANE
+    })
+
+    // Reminted handle on an equivalent pane in the same workspace reuses with 0 extra spawns.
+    liveTerminals.delete('term_rebound_1')
+    liveTerminals.set('term_reminted', { paneKey: MOVED_PANE, worktreeId: 'workspace' })
+    const reused = await ensureWorkflowCoordinatorEnv(workflowId, admission, 'collect', readyBefore)
+    expect(reused).toEqual({
+      ORCA_AI_INFRA_COORDINATOR_RUN: run.id,
+      ORCA_AI_INFRA_COORDINATOR_TERMINAL: 'term_reminted'
+    })
+    expect(fixture.createTerminal).toHaveBeenCalledTimes(1)
+
+    // Wrong-worktree handle triggers a fresh rebind on blocked/recovery_required.
+    liveTerminals.set('term_reminted', { paneKey: MOVED_PANE, worktreeId: 'other-workspace' })
+    const replaced = await ensureWorkflowCoordinatorEnv(
+      workflowId,
+      admission,
+      'collect',
+      makeView(workflowId, { status: 'blocked' })
+    )
+    expect(replaced).toEqual({
+      ORCA_AI_INFRA_COORDINATOR_RUN: run.id,
+      ORCA_AI_INFRA_COORDINATOR_TERMINAL: 'term_rebound_2'
+    })
+    expect(fixture.createTerminal).toHaveBeenCalledTimes(2)
+  })
+
+  it('skips spawning when inactive, running without ready stages, or workspace is missing', async () => {
+    const { db, run } = setupLocalRun()
+    const workflowId = randomUUID()
+    const admission = makeAdmission(workflowId, run.id)
+    retireCoordinatorPaneRuns(db, OLD_PANE)
+
+    for (const status of [
+      'paused',
+      'awaiting_decision',
+      'completed',
+      'archived',
+      'stopped'
+    ] as const) {
+      await expect(
+        ensureWorkflowCoordinatorEnv(
+          workflowId,
+          admission,
+          'collect',
+          makeView(workflowId, { status })
+        )
+      ).resolves.toBeUndefined()
+    }
+    await expect(
+      ensureWorkflowCoordinatorEnv(
+        workflowId,
+        admission,
+        'collect',
+        makeView(workflowId, {
+          status: 'running',
+          stages: [
+            { id: 's1', role: 'research', model: 'gpt-6.2-astra', status: 'running', artifacts: [] }
+          ]
+        })
+      )
+    ).resolves.toBeUndefined()
+    expect(fixture.createTerminal).not.toHaveBeenCalled()
+
+    fixture.resolveWorkspace.mockRejectedValueOnce(new Error('workspace_not_found'))
+    await expect(
+      ensureWorkflowCoordinatorEnv(
+        workflowId,
+        admission,
+        'collect',
+        makeView(workflowId, { status: 'recovery_required' })
+      )
+    ).resolves.toBeUndefined()
+    expect(fixture.createTerminal).not.toHaveBeenCalled()
+  })
+
+  it('retries collect once after force-rebind on both missing-coordinator error strings', async () => {
+    for (const blockedError of [
+      'worker-start needs the coordinator bound to the Run, or a worker on an active Dispatch in it.',
+      'No terminal matches --from term_old. Nothing was started; no effects were applied.'
+    ]) {
+      fixture.db?.close()
+      fixture.createTerminal.mockReset()
+      const { db, run } = setupLocalRun()
+      const workflowId = randomUUID()
+      const admission = makeAdmission(workflowId, run.id)
+      retireCoordinatorPaneRuns(db, OLD_PANE)
+
+      const before = makeView(workflowId, {
+        status: 'running',
+        stages: [
+          { id: 's1', role: 'research', model: 'gpt-6.2-astra', status: 'running', artifacts: [] }
+        ]
+      })
+      const execute = vi
+        .fn()
+        .mockResolvedValueOnce({ status: 'blocked', error: blockedError })
+        .mockResolvedValueOnce({ status: 'running' })
+
+      const result = await runWithWorkflowCoordinator(
+        workflowId,
+        admission,
+        'collect',
+        before,
+        execute
+      )
+      expect(result).toEqual({ status: 'running' })
+      expect(execute).toHaveBeenCalledTimes(2)
+      expect(execute.mock.calls[0]?.[0]).toBeUndefined()
+      expect(execute.mock.calls[1]?.[0]).toEqual({
+        ORCA_AI_INFRA_COORDINATOR_RUN: run.id,
+        ORCA_AI_INFRA_COORDINATOR_TERMINAL: 'term_rebound_1'
+      })
+      expect(fixture.createTerminal).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('retires newly spawned terminal on bindRun failure and resolves legacy control/run-meta.json', async () => {
+    const { db, run } = setupLocalRun()
+    const workflowId = randomUUID()
+    const controlDir = join(directory, workflowId, 'control')
+    await mkdir(controlDir, { recursive: true, mode: 0o700 })
+    await writeFile(
+      join(controlDir, 'run-meta.json'),
+      JSON.stringify({ run: run.id, workspaceId: 'workspace', terminal: 'term_old' }),
+      { mode: 0o600 }
+    )
+    retireCoordinatorPaneRuns(db, OLD_PANE)
+
+    // First attempt fails bindRun -> newly spawned terminal is retired cleanly.
+    const bindSpy = vi.spyOn(db, 'bindRun').mockImplementationOnce(() => {
+      throw new Error('db_locked')
+    })
+    const blocked = makeView(workflowId, { status: 'blocked' })
+    await expect(
+      ensureWorkflowCoordinatorEnv(workflowId, { kind: 'missing' }, 'collect', blocked)
+    ).resolves.toBeUndefined()
+    expect(fixture.closeTerminal).toHaveBeenCalledWith('term_rebound_1')
+    bindSpy.mockRestore()
+
+    // Second attempt succeeds via legacy control/run-meta.json fallback.
+    const rebound = await ensureWorkflowCoordinatorEnv(
+      workflowId,
+      { kind: 'missing' },
+      'collect',
+      blocked
+    )
+    expect(rebound).toEqual({
+      ORCA_AI_INFRA_COORDINATOR_RUN: run.id,
+      ORCA_AI_INFRA_COORDINATOR_TERMINAL: 'term_rebound_2'
+    })
+  })
 })

@@ -62,7 +62,15 @@ vi.mock('../workflow-process', () => ({
   workflowProfileDirectory: () => workflowFixture.directory,
   runWorkflowProgram: workflowFixture.engine
 }))
-vi.mock('../workflow-coordinator', () => ({}))
+vi.mock('../workflow-coordinator', () => ({
+  runWithWorkflowCoordinator: async (
+    _id: string,
+    _admission: unknown,
+    _action: string,
+    _before: unknown,
+    execute: (env: undefined) => Promise<unknown>
+  ) => execute(undefined)
+}))
 
 const FIXED_CLOCK = (): string => '2026-11-29T12:00:00Z'
 

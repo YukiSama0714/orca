@@ -30,7 +30,15 @@ vi.mock('../workflow-process', () => ({
   workflowProfileDirectory: () => fixture.directory,
   runWorkflowProgram: fixture.engine
 }))
-vi.mock('../workflow-coordinator', () => ({}))
+vi.mock('../workflow-coordinator', () => ({
+  runWithWorkflowCoordinator: async (
+    _id: string,
+    _admission: unknown,
+    _action: string,
+    _before: unknown,
+    execute: (env: undefined) => Promise<unknown>
+  ) => execute(undefined)
+}))
 
 let run: AiInfraRun
 let view: string
